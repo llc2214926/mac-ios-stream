@@ -1,0 +1,19 @@
+.DS_Store
+build/
+DerivedData/
+.build/
+xcuserdata/
+*.xcuserstate
+__pycache__/
+*.pyc
+
+# 测试和专用验证材料只在本地保留。
+verification/
+[Tt]ests/
+__tests__/
+[Tt]estSupport/
+[Ff]ixtures/
+[Mm]ocks/
+*Tests.swift
+*.test.*
+*.spec.*

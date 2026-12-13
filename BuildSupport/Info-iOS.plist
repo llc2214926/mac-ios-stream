@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>近映 iOS</string>
+    <key>CFBundleIdentifier</key>
+    <string>app.nearview.ios</string>
+    <key>CFBundleName</key>
+    <string>NearviewIOS</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSRequiresIPhoneOS</key>
+    <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>扫描 Mac 上显示的近映配对二维码以建立本地安全连接。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>近映通过本地网络只读访问你已配对的 Mac。</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>UILaunchScreen</key>
+    <dict/>
+</dict>
+</plist>

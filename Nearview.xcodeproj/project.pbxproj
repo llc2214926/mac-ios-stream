@@ -1,0 +1,469 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		852C36DC7BA07F4162E4B1D0 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = iOSApp/BrowserApp.swift;
+			sourceTree = SOURCE_ROOT;
+		};
+		639AE0AC18F54F554415C99A = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = Shared/PairingPayload.swift;
+			sourceTree = SOURCE_ROOT;
+		};
+		9B0F70609D4B9E3B991AA8DA = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = Shared/PinnedSession.swift;
+			sourceTree = SOURCE_ROOT;
+		};
+		545452E798802CE116E7DF6C = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = iOSApp/PinnedAssetPlayer.swift;
+			sourceTree = SOURCE_ROOT;
+		};
+		3E9DB2C12509DFC13286C262 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = iOSApp/Scanner/PairingScanner.swift;
+			sourceTree = SOURCE_ROOT;
+		};
+		1757DC377B4D9F1CCA20DCE5 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = MacApp/DufsService.swift;
+			sourceTree = SOURCE_ROOT;
+		};
+		2356A4656DDB9CAC48519B43 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = MacApp/MacApp.swift;
+			sourceTree = SOURCE_ROOT;
+		};
+		B39A8704B1C14E65B8444016 = {
+			isa = PBXFileReference;
+			lastKnownFileType = compiled.mach-o.executable;
+			path = Resources/dufs/dufs;
+			sourceTree = SOURCE_ROOT;
+		};
+		F0E7FCACDD7177DB6932ADC3 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = BuildSupport/Info-iOS.plist;
+			sourceTree = SOURCE_ROOT;
+		};
+		3DDB46530DBB63F77A8FEB80 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = BuildSupport/Info-Mac.plist;
+			sourceTree = SOURCE_ROOT;
+		};
+		D95C01042F27E34D39292774 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = BuildSupport/iOS.entitlements;
+			sourceTree = SOURCE_ROOT;
+		};
+		DD20BB7DF2D344134A0145C4 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = BuildSupport/Mac.entitlements;
+			sourceTree = SOURCE_ROOT;
+		};
+		C1BA38E990B11B335CE94664 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = BuildSupport/Dufs.entitlements;
+			sourceTree = SOURCE_ROOT;
+		};
+		8DE9C9CF0F81F4AB8C8132F8 = {
+			isa = PBXFileReference;
+			lastKnownFileType = compiled.mach-o.executable;
+			path = dufs-helper;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		D04ED3106E0303408D1CDBB3 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = NO;
+			path = Nearview-iOS.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		9AD2DF3624FB07EAD25CE8AE = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = NO;
+			path = Nearview-Mac.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		907C32655FF417B7743E4402 = {
+			isa = PBXBuildFile;
+			fileRef = 852C36DC7BA07F4162E4B1D0;
+		};
+		8FC9DE528D63ABE5FBB21C41 = {
+			isa = PBXBuildFile;
+			fileRef = 639AE0AC18F54F554415C99A;
+		};
+		B82DC49E1DD6FA356870CB1B = {
+			isa = PBXBuildFile;
+			fileRef = 9B0F70609D4B9E3B991AA8DA;
+		};
+		3411CC940B5B40B5A510841A = {
+			isa = PBXBuildFile;
+			fileRef = 545452E798802CE116E7DF6C;
+		};
+		60EF8618ABC23BFDD995B5CF = {
+			isa = PBXBuildFile;
+			fileRef = 3E9DB2C12509DFC13286C262;
+		};
+		A8ABF41D57892C67AB5ABD64 = {
+			isa = PBXBuildFile;
+			fileRef = 2356A4656DDB9CAC48519B43;
+		};
+		E20E5EDBA5FD45FAB89466AF = {
+			isa = PBXBuildFile;
+			fileRef = 639AE0AC18F54F554415C99A;
+		};
+		C0C1150406BCFE3F7DC67C99 = {
+			isa = PBXBuildFile;
+			fileRef = 9B0F70609D4B9E3B991AA8DA;
+		};
+		5AFC17B45E75F4D86C889E52 = {
+			isa = PBXBuildFile;
+			fileRef = 1757DC377B4D9F1CCA20DCE5;
+		};
+		B2B0ED80349F2E9032084685 = {
+			isa = PBXBuildFile;
+			fileRef = 8DE9C9CF0F81F4AB8C8132F8;
+			settings = {
+				ATTRIBUTES = (
+					CodeSignOnCopy,
+				);
+			};
+		};
+		790D92D7546564BD63D7CABE = {
+			isa = PBXGroup;
+			children = (
+				D04ED3106E0303408D1CDBB3,
+				9AD2DF3624FB07EAD25CE8AE,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		C2424A66657EE027E5C99EF4 = {
+			isa = PBXGroup;
+			children = (
+				852C36DC7BA07F4162E4B1D0,
+				545452E798802CE116E7DF6C,
+				3E9DB2C12509DFC13286C262,
+				F0E7FCACDD7177DB6932ADC3,
+				D95C01042F27E34D39292774,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		A06ADF530D9E7B1273A9F44D = {
+			isa = PBXGroup;
+			children = (
+				2356A4656DDB9CAC48519B43,
+				1757DC377B4D9F1CCA20DCE5,
+				3DDB46530DBB63F77A8FEB80,
+				DD20BB7DF2D344134A0145C4,
+				C1BA38E990B11B335CE94664,
+			);
+			name = Mac;
+			sourceTree = "<group>";
+		};
+		6D0A97EEAAF552965740DCDE = {
+			isa = PBXGroup;
+			children = (
+				639AE0AC18F54F554415C99A,
+				9B0F70609D4B9E3B991AA8DA,
+			);
+			name = Shared;
+			sourceTree = "<group>";
+		};
+		C3CD43B07B89B9C4C50273A3 = {
+			isa = PBXGroup;
+			children = (
+				B39A8704B1C14E65B8444016,
+			);
+			name = Resources;
+			sourceTree = "<group>";
+		};
+		FDCE55458AEDB923E3349CD3 = {
+			isa = PBXGroup;
+			children = (
+				C2424A66657EE027E5C99EF4,
+				A06ADF530D9E7B1273A9F44D,
+				6D0A97EEAAF552965740DCDE,
+				C3CD43B07B89B9C4C50273A3,
+				790D92D7546564BD63D7CABE,
+			);
+			sourceTree = SOURCE_ROOT;
+		};
+		2A31A610D585499E7F7AFBBD = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				907C32655FF417B7743E4402,
+				8FC9DE528D63ABE5FBB21C41,
+				B82DC49E1DD6FA356870CB1B,
+				3411CC940B5B40B5A510841A,
+				60EF8618ABC23BFDD995B5CF,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BF0C886F2AB7444E6AD6F463 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A8ABF41D57892C67AB5ABD64,
+				E20E5EDBA5FD45FAB89466AF,
+				C0C1150406BCFE3F7DC67C99,
+				5AFC17B45E75F4D86C889E52,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B6E121C4CAE8B958715D2344 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		5E4B14DFF6EEC0F9BDEFF9DB = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0DFCDF94A33F71B91B69907B = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FCE661C83F87B329D425E8D3 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BE323A26E3618672F5F3C24F = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+			inputPaths = (
+				"$(PROJECT_DIR)/Resources/dufs/dufs",
+				"$(PROJECT_DIR)/BuildSupport/Dufs.entitlements",
+			);
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/dufs-helper",
+			);
+			name = "Prepare sandboxed dufs helper";
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nhelper=\"$BUILT_PRODUCTS_DIR/dufs-helper\"\ncp \"$PROJECT_DIR/Resources/dufs/dufs\" \"$helper\"\n/usr/bin/codesign --force --sign - --identifier app.nearview.mac.dufs --options runtime --entitlements \"$PROJECT_DIR/BuildSupport/Dufs.entitlements\" \"$helper\"\n";
+		};
+		9B651EF3196D62BDDF8F2438 = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B2B0ED80349F2E9032084685,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			dstPath = "";
+			dstSubfolderSpec = 6;
+			name = "Copy dufs to MacOS";
+		};
+		2879CB63FFAEEE98C564D678 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		EEF16E1474C695D4AD7A2FEF = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		93E5411C8426D6A2F35A6649 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = BuildSupport/iOS.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = BuildSupport/Info-iOS.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.nearview.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		0A425E2330D3ED0164B27BFB = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = BuildSupport/iOS.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = BuildSupport/Info-iOS.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.nearview.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		38C76CC30F5605912D8F8867 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = BuildSupport/Mac.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = BuildSupport/Info-Mac.plist;
+				ARCHS = arm64;
+				SUPPORTED_PLATFORMS = macosx;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.nearview.mac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		10E9676A8EC3DD0AC896CD59 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = BuildSupport/Mac.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = BuildSupport/Info-Mac.plist;
+				ARCHS = arm64;
+				SUPPORTED_PLATFORMS = macosx;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.nearview.mac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		1E56F87B57F2389817940826 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2879CB63FFAEEE98C564D678,
+				EEF16E1474C695D4AD7A2FEF,
+			);
+			defaultConfigurationIsVisible = NO;
+			defaultConfigurationName = Debug;
+		};
+		0A8ECF28BB0F9877B6DFA776 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				93E5411C8426D6A2F35A6649,
+				0A425E2330D3ED0164B27BFB,
+			);
+			defaultConfigurationIsVisible = NO;
+			defaultConfigurationName = Debug;
+		};
+		1005BBAFC7B4FE88A1C730BF = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				38C76CC30F5605912D8F8867,
+				10E9676A8EC3DD0AC896CD59,
+			);
+			defaultConfigurationIsVisible = NO;
+			defaultConfigurationName = Debug;
+		};
+		71E1534C3118DB11AAF440DA = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0A8ECF28BB0F9877B6DFA776;
+			buildPhases = (
+				2A31A610D585499E7F7AFBBD,
+				B6E121C4CAE8B958715D2344,
+				0DFCDF94A33F71B91B69907B,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = "Nearview iOS";
+			productName = Nearview-iOS;
+			productReference = D04ED3106E0303408D1CDBB3;
+			productType = com.apple.product-type.application;
+		};
+		E2B950DCCCC6DEA99FAD425A = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1005BBAFC7B4FE88A1C730BF;
+			buildPhases = (
+				BF0C886F2AB7444E6AD6F463,
+				5E4B14DFF6EEC0F9BDEFF9DB,
+				FCE661C83F87B329D425E8D3,
+				BE323A26E3618672F5F3C24F,
+				9B651EF3196D62BDDF8F2438,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = "Nearview Mac";
+			productName = Nearview-Mac;
+			productReference = 9AD2DF3624FB07EAD25CE8AE;
+			productType = com.apple.product-type.application;
+		};
+		244210E48437B6556980A702 = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					71E1534C3118DB11AAF440DA = {
+						CreatedOnToolsVersion = 27.2;
+					};
+					E2B950DCCCC6DEA99FAD425A = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = 1E56F87B57F2389817940826;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			knownRegions = (
+				en,
+				Base,
+				zh_CN,
+			);
+			mainGroup = FDCE55458AEDB923E3349CD3;
+			productRefGroup = 790D92D7546564BD63D7CABE;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				71E1534C3118DB11AAF440DA,
+				E2B950DCCCC6DEA99FAD425A,
+			);
+		};
+	};
+	rootObject = 244210E48437B6556980A702;
+}
