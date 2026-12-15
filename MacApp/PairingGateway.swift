@@ -1,0 +1,321 @@
+import CryptoKit
+import Foundation
+import Network
+
+struct GatewayRequest {
+    let method: String
+    let target: String
+    let headers: [String: String]
+    let body: Data
+
+    var basic: (String, String)? {
+        guard let value = headers["authorization"], value.hasPrefix("Basic "),
+              let data = Data(base64Encoded: String(value.dropFirst(6))),
+              let text = String(data: data, encoding: .utf8), let colon = text.firstIndex(of: ":") else { return nil }
+        return (String(text[..<colon]), String(text[text.index(after: colon)...]))
+    }
+
+    // 一条连接只接受一个固定长度请求，拒绝重复报头、分块请求及流水线数据。
+    static func parse(_ data: Data) throws -> GatewayRequest? {
+        guard data.count <= 20_480 else { throw GatewayError.badRequest }
+        guard let marker = data.range(of: Data([13, 10, 13, 10])) else {
+            guard data.count <= 16_384 else { throw GatewayError.badRequest }
+            return nil
+        }
+        guard marker.upperBound <= 16_384,
+              let text = String(data: data[..<marker.lowerBound], encoding: .ascii) else { throw GatewayError.badRequest }
+        let lines = text.components(separatedBy: "\r\n")
+        let first = (lines.first ?? "").split(separator: " ", omittingEmptySubsequences: false)
+        guard first.count == 3, first[2] == "HTTP/1.1" || first[2] == "HTTP/1.0",
+              ["GET", "HEAD", "POST"].contains(String(first[0])), first[1].hasPrefix("/"), !first[1].hasPrefix("//"),
+              !first[1].contains("#"), first[1].utf8.allSatisfy({ $0 > 32 && $0 < 127 }) else { throw GatewayError.badRequest }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { throw GatewayError.badRequest }
+            let name = String(line[..<colon]).lowercased()
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, name.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }),
+                  value.utf8.allSatisfy({ $0 == 9 || ($0 >= 32 && $0 < 127) }), headers[name] == nil else { throw GatewayError.badRequest }
+            headers[name] = value
+        }
+        guard headers["transfer-encoding"] == nil, headers["expect"] == nil else { throw GatewayError.badRequest }
+        let length: Int
+        if let value = headers["content-length"] {
+            guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }), let count = Int(value), count <= 4_096 else { throw GatewayError.badRequest }
+            length = count
+        } else { length = 0 }
+        guard first[0] == "POST" || length == 0 else { throw GatewayError.badRequest }
+        let expected = marker.upperBound + length
+        guard data.count <= expected else { throw GatewayError.badRequest }
+        guard data.count == expected else { return nil }
+        return GatewayRequest(method: String(first[0]), target: String(first[1]), headers: headers, body: Data(data[marker.upperBound...]))
+    }
+}
+
+enum GatewayError: LocalizedError {
+    case badRequest, unavailable
+    var errorDescription: String? {
+        switch self {
+        case .badRequest: "请求格式无效。"
+        case .unavailable: "视频共享服务暂时不可用。"
+        }
+    }
+}
+
+final class PairingGateway: @unchecked Sendable {
+    private final class Client: @unchecked Sendable {
+        let id = UUID()
+        let connection: NWConnection
+        var backend: NWConnection?
+        var header = Data()
+        var deviceID: String?
+        var lastActivity = Date()
+        var parsed = false
+        var closed = false
+        init(_ connection: NWConnection) { self.connection = connection }
+    }
+    private let queue = DispatchQueue(label: "nearview.device-gateway", qos: .userInitiated)
+    private let registry: DeviceRegistry
+    private let identity: ServerIdentity
+    private let address: String
+    private let rootName: String
+    private let backendPort: UInt16
+    private let backendAuth: String
+    private let indexDirectory: URL
+    private let indexKey: SymmetricKey
+    private let onChange: @Sendable () -> Void
+    private let onFailure: @Sendable (String) -> Void
+    private var listener: NWListener?
+    private var clients: [UUID: Client] = [:]
+    private var timer: DispatchSourceTimer?
+    private var stopped = false
+    private var lastNotification = Date.distantPast
+    private var startContinuation: CheckedContinuation<Void, Error>?
+
+    init(registry: DeviceRegistry, identity: ServerIdentity, address: String, rootName: String,
+         backendPort: UInt16, backendCredential: DeviceRegistry.Credential, indexDirectory: URL,
+         indexPayload: PairingPayload, onChange: @escaping @Sendable () -> Void,
+         onFailure: @escaping @Sendable (String) -> Void) {
+        self.registry = registry
+        self.identity = identity
+        self.address = address
+        self.rootName = rootName
+        self.backendPort = backendPort
+        backendAuth = Data("\(backendCredential.username):\(backendCredential.password)".utf8).base64EncodedString()
+        self.indexDirectory = indexDirectory
+        indexKey = VideoCatalog.key(for: indexPayload)
+        self.onChange = onChange
+        self.onFailure = onFailure
+    }
+
+    func start() async throws {
+        try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    guard !self.stopped else { throw CancellationError() }
+                    let tls = NWProtocolTLS.Options()
+                    sec_protocol_options_set_local_identity(tls.securityProtocolOptions, self.identity.identity)
+                    sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+                    let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+                    parameters.allowLocalEndpointReuse = true
+                    parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(self.address), port: NWEndpoint.Port(rawValue: UInt16(self.registry.port))!)
+                    let listener = try NWListener(using: parameters)
+                    listener.service = NWListener.Service(name: self.registry.serviceID.uuidString, type: "_nearview._tcp",
+                                                          txtRecord: NetService.data(fromTXTRecord: ["ipv4": Data(self.address.utf8)]))
+                    self.listener = listener
+                    self.startContinuation = continuation
+                    listener.stateUpdateHandler = { [weak self] state in
+                        guard let self else { return }
+                        switch state {
+                        case .ready:
+                            self.finishStarting()
+                        case .failed(let error):
+                            if self.startContinuation != nil { self.finishStarting(error) }
+                            else if !self.stopped { self.onFailure(error.localizedDescription) }
+                        case .cancelled:
+                            self.finishStarting(CancellationError())
+                        default: break
+                        }
+                    }
+                    listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+                    listener.start(queue: self.queue)
+                    self.queue.asyncAfter(deadline: .now() + 10) { [weak self] in
+                        guard let self, self.startContinuation != nil else { return }
+                        self.finishStarting(GatewayError.unavailable)
+                        self.stop()
+                    }
+                    let timer = DispatchSource.makeTimerSource(queue: self.queue)
+                    timer.schedule(deadline: .now() + 2, repeating: 2)
+                    timer.setEventHandler { [weak self] in
+                        guard let self else { return }
+                        for client in Array(self.clients.values) where Date().timeIntervalSince(client.lastActivity) > (client.parsed ? 30 : 10) { self.close(client) }
+                    }
+                    self.timer = timer
+                    timer.resume()
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+        } onCancel: { self.stop() }
+    }
+
+    private func finishStarting(_ error: Error? = nil) {
+        guard let continuation = startContinuation else { return }
+        startContinuation = nil
+        if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+    }
+
+    func stop(completion: @escaping @Sendable () -> Void = {}) {
+        queue.async {
+            self.stopped = true
+            self.finishStarting(CancellationError())
+            self.listener?.cancel()
+            self.listener = nil
+            self.timer?.cancel()
+            self.timer = nil
+            for client in Array(self.clients.values) { self.close(client) }
+            completion()
+        }
+    }
+
+    func disconnect(_ id: String) {
+        queue.async { self.disconnectNow(id) }
+    }
+
+    private func disconnectNow(_ id: String) {
+        for client in Array(clients.values) where client.deviceID == id { close(client) }
+    }
+
+    private func accept(_ connection: NWConnection) {
+        guard !stopped, clients.count < 128 else { connection.cancel(); return }
+        let client = Client(connection)
+        clients[client.id] = client
+        connection.stateUpdateHandler = { [weak self, weak client] state in
+            guard let self, let client else { return }
+            switch state {
+            case .ready: self.readRequest(client)
+            case .failed, .cancelled: self.close(client)
+            default: break
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    private func close(_ client: Client) {
+        guard !client.closed else { return }
+        client.closed = true
+        client.connection.stateUpdateHandler = nil
+        client.backend?.stateUpdateHandler = nil
+        client.backend?.cancel()
+        client.connection.cancel()
+        clients.removeValue(forKey: client.id)
+    }
+
+    private func readRequest(_ client: Client) {
+        client.connection.receive(minimumIncompleteLength: 1, maximumLength: 8_192) { [weak self, weak client] data, _, complete, error in
+            guard let self, let client, !client.closed else { return }
+            if let data { client.header.append(data) }
+            do {
+                if let request = try GatewayRequest.parse(client.header) {
+                    client.parsed = true
+                    client.header.removeAll()
+                    self.route(request, client: client)
+                } else if complete || error != nil { self.close(client) }
+                else { self.readRequest(client) }
+            } catch { self.reply(client, status: 400, body: Data("请求格式无效。".utf8)) }
+        }
+    }
+
+    private func reply(_ client: Client, status: Int = 200, body: Data, head: Bool = false) {
+        guard !client.closed else { return }
+        let reason = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict", 503: "Service Unavailable"][status] ?? "Error"
+        var data = Data("HTTP/1.1 \(status) \(reason)\r\nContent-Length: \(body.count)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+        if !head { data.append(body) }
+        client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] _ in
+            guard let self, let client else { return }
+            self.close(client)
+        })
+    }
+
+    private func route(_ request: GatewayRequest, client: Client) {
+        guard let components = URLComponents(string: "http://localhost" + request.target),
+              components.path.hasPrefix(registry.pathPrefix + "/"),
+              !components.path.contains("\\"), !components.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              let (username, secret) = request.basic else { reply(client, status: 401, body: Data("授权已失效，请重新配对。".utf8)); return }
+        let suffix = String(components.path.dropFirst(registry.pathPrefix.count + 1))
+        do {
+            if suffix == "__nearview_pair", request.method == "POST" {
+                let claim = try JSONDecoder().decode(PairingClaim.self, from: request.body)
+                let result = try registry.claim(claim, username: username, password: secret, host: address,
+                                                pin: identity.publicKeySHA256, rootName: rootName)
+                if let id = result.replaced { disconnectNow(id) }
+                onChange()
+                reply(client, body: try JSONEncoder().encode(result.payload))
+                return
+            }
+            guard request.method == "GET" || request.method == "HEAD" else { throw GatewayError.badRequest }
+            guard let id = registry.authorize(username: username, password: secret) else { reply(client, status: 401, body: Data("授权已失效，请重新配对。".utf8)); return }
+            client.deviceID = id
+            if Date().timeIntervalSince(lastNotification) >= 5 { lastNotification = Date(); onChange() }
+            if suffix == "__nearview_status" {
+                reply(client, body: try JSONEncoder().encode(SharedServerStatus(rootName: rootName)), head: request.method == "HEAD")
+            } else if suffix == "__nearview_catalog" {
+                let items = components.queryItems ?? []
+                guard items.count == 1, items[0].name == "path", let relative = items[0].value,
+                      relative.isEmpty || relative.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ VideoCatalog.validName(String($0)) }) else { throw GatewayError.badRequest }
+                let location = indexDirectory.appendingPathComponent(VideoCatalog.fileName(for: relative))
+                guard let size = try location.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= VideoCatalog.maximumBytes + 28 else { throw GatewayError.badRequest }
+                let encrypted = try Data(contentsOf: location)
+                let data = try AES.GCM.open(AES.GCM.SealedBox(combined: encrypted), using: indexKey, authenticating: Data(relative.utf8))
+                reply(client, body: data, head: request.method == "HEAD")
+            } else {
+                guard !suffix.isEmpty, VideoCatalog.isVideo((suffix as NSString).lastPathComponent) else { reply(client, status: 404, body: Data()); return }
+                proxy(request, client: client)
+            }
+        } catch DeviceRegistry.Failure.limitReached {
+            reply(client, status: 409, body: Data(DeviceRegistry.Failure.limitReached.localizedDescription.utf8))
+        } catch DeviceRegistry.Failure.unauthorized {
+            reply(client, status: 401, body: Data(DeviceRegistry.Failure.unauthorized.localizedDescription.utf8))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            reply(client, status: 404, body: Data("视频目录已移除或暂时不可用。".utf8))
+        } catch { reply(client, status: 400, body: Data(error.localizedDescription.utf8)) }
+    }
+
+    private func proxy(_ request: GatewayRequest, client: Client) {
+        let backend = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: backendPort)!, using: .tcp)
+        client.backend = backend
+        var header = "\(request.method) \(request.target) HTTP/1.1\r\nHost: 127.0.0.1:\(backendPort)\r\nAuthorization: Basic \(backendAuth)\r\nConnection: close\r\n"
+        for name in ["range", "if-range", "if-none-match", "if-modified-since", "accept"] {
+            if let value = request.headers[name] { header += "\(name): \(value)\r\n" }
+        }
+        header += "\r\n"
+        let bytes = Data(header.utf8)
+        backend.stateUpdateHandler = { [weak self, weak client] state in
+            guard let self, let client, !client.closed else { return }
+            switch state {
+            case .ready:
+                backend.send(content: bytes, completion: .contentProcessed { [weak self, weak client] error in
+                    guard let self, let client, !client.closed else { return }
+                    if error != nil { self.close(client) } else { self.pipe(client) }
+                })
+            case .failed, .cancelled: self.close(client)
+            default: break
+            }
+        }
+        backend.start(queue: queue)
+    }
+
+    // 每次发送完成后才读取下一块，使慢设备只占用固定大小的转发缓冲。
+    private func pipe(_ client: Client) {
+        client.backend?.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak client] data, _, complete, error in
+            guard let self, let client, !client.closed else { return }
+            client.lastActivity = Date()
+            guard let data, !data.isEmpty else { self.close(client); return }
+            client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] sendError in
+                guard let self, let client, !client.closed else { return }
+                if complete || error != nil || sendError != nil { self.close(client) }
+                else { self.pipe(client) }
+            })
+        }
+    }
+}

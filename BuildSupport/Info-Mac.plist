@@ -12,6 +12,17 @@
     <string>APPL</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.video</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_nearview._tcp</string>
+    </array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>NSLocalNetworkUsageDescription</key>
     <string>近映只在本地网络向已配对设备共享你选择的目录。</string>
 </dict>

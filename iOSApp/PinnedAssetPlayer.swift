@@ -7,7 +7,7 @@ final class PinnedAssetPlayer {
     let player: AVPlayer?
     private let resourceLoader: PinnedAssetResourceLoader?
 
-    init(_ payload: PairingPayload, pathSegments: [String]) {
+    init(_ payload: PairingPayload, pathSegments: [String], onTransferRate: @escaping @Sendable (Double) -> Void) {
         guard let url = payload.url(pathComponents: pathSegments),
               var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             player = nil
@@ -20,7 +20,7 @@ final class PinnedAssetPlayer {
             resourceLoader = nil
             return
         }
-        let loader = PinnedAssetResourceLoader(originURL: url, payload: payload)
+        let loader = PinnedAssetResourceLoader(originURL: url, payload: payload, onTransferRate: onTransferRate)
         let asset = AVURLAsset(url: assetURL)
         asset.resourceLoader.setDelegate(loader, queue: loader.queue)
         resourceLoader = loader
@@ -57,23 +57,42 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
     private var taskRequests: [Int: ObjectIdentifier] = [:]
     private var taskKinds: [Int: TaskKind] = [:]
     private var isInvalidated = false
+    private let onTransferRate: @Sendable (Double) -> Void
+    private var transferTimer: DispatchSourceTimer?
+    private var receivedByteCount = 0.0
+    private var lastTransferSample = ProcessInfo.processInfo.systemUptime
 
-    init(originURL: URL, payload: PairingPayload) {
+    init(originURL: URL, payload: PairingPayload, onTransferRate: @escaping @Sendable (Double) -> Void) {
         self.originURL = originURL
+        self.onTransferRate = onTransferRate
         auth = "Basic " + Data("\(payload.username):\(payload.credential)".utf8).base64EncodedString()
-        super.init(pin: payload.certificateSHA256, origin: originURL)
+        super.init(pin: payload.certificateSHA256, origin: originURL, pinsPublicKey: payload.version == 2)
         let delegateQueue = OperationQueue()
         delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.underlyingQueue = queue
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         session = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1, repeating: .seconds(1), leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.isInvalidated else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.onTransferRate(self.receivedByteCount / max(now - self.lastTransferSample, 0.001))
+            self.receivedByteCount = 0
+            self.lastTransferSample = now
+        }
+        transferTimer = timer
+        timer.resume()
     }
 
     func invalidate() {
         queue.async { [self] in
             guard !isInvalidated else { return }
             isInvalidated = true
+            transferTimer?.cancel()
+            transferTimer = nil
+            onTransferRate(0)
             for key in Array(requests.keys) { finish(key, error: URLError(.cancelled)) }
             session.invalidateAndCancel()
         }
@@ -111,11 +130,15 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
         }
         switch kind {
         case .head:
-            guard http.statusCode == 200,
-                  let value = http.value(forHTTPHeaderField: "Content-Length"),
+            guard http.statusCode == 200 else {
+                completionHandler(.cancel)
+                finish(key, error: MediaError.httpStatus(http.statusCode))
+                return
+            }
+            guard let value = http.value(forHTTPHeaderField: "Content-Length"),
                   let length = Int64(value), length > 0 else {
                 completionHandler(.cancel)
-                finish(key, error: MediaError.invalidResponse)
+                finish(key, error: MediaError.missingOrEmptyFile)
                 return
             }
             state.contentLength = length
@@ -151,6 +174,7 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
             return
         }
         state.received = total
+        receivedByteCount += Double(data.count)
         request.respond(with: data)
     }
 
@@ -217,11 +241,16 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
 }
 
 private enum MediaError: LocalizedError {
-    case invalidResponse, invalidRange
+    case invalidResponse, invalidRange, missingOrEmptyFile, httpStatus(Int)
     var errorDescription: String? {
         switch self {
-        case .invalidResponse: "无法安全读取此文件，或文件为空。"
+        case .invalidResponse: "服务器没有返回可用的视频信息。"
         case .invalidRange: "服务器返回的视频数据范围无效。"
+        case .missingOrEmptyFile: "服务器没有提供有效的文件大小；文件可能为空、无法访问或已被移除。"
+        case .httpStatus(401): "Mac 拒绝了此设备的读取请求；请重新配对。"
+        case .httpStatus(403): "Mac 拒绝了视频读取请求；请确认该设备仍有授权。"
+        case .httpStatus(404): "Mac 上的视频已移动或删除；请刷新目录。"
+        case .httpStatus(let status): "Mac 返回 HTTP \(status)，无法读取视频。请确认共享仍开启并重试。"
         }
     }
 }

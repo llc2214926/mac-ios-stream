@@ -1,137 +1,272 @@
 import Foundation
 import Combine
-import Security
 import Darwin
+import OSLog
 
 @MainActor
 final class DufsService: ObservableObject {
     @Published private(set) var status = "已停止"
     @Published private(set) var rootURL: URL?
     @Published private(set) var pairingPayload: PairingPayload?
+    @Published private(set) var devices: [AuthorizedDevice] = []
+    @Published private(set) var maximumDevices = 1
+    @Published private(set) var invitationPending = true
+    @Published private(set) var keychainRecoveryNeeded = false
 
+    private var registry: DeviceRegistry?
+    private let logger = Logger(subsystem: "app.nearview.mac", category: "sharing")
+    private var registryError: Error?
     private var process: Process?
     private var sessionDirectory: URL?
     private var launchTask: Task<Void, Error>?
+    private var videoIndex: VideoIndex?
+    private var gateway: PairingGateway?
+    private var endpoint: (host: String, pin: String)?
     private var generation = UUID()
+
+    init() {
+        do {
+            registry = try DeviceRegistry()
+            refreshDevices()
+        } catch {
+            registry = nil
+            registryError = error
+            keychainRecoveryNeeded = PairingKeychain.isAuthorizationError(error)
+            status = error.localizedDescription
+            logFailure(error, operation: "initialize device registry")
+        }
+    }
+
+    private func logFailure(_ error: Error, operation: String) {
+        let value = error as NSError
+        logger.error("\(operation, privacy: .public) failed [\(value.domain, privacy: .public) \(value.code)]: \(value.localizedDescription, privacy: .private)")
+    }
+
+    private func requireRegistry() throws -> DeviceRegistry {
+        guard let registry else { throw registryError ?? DeviceRegistry.Failure.invalidState }
+        return registry
+    }
+
+    private func refreshDevices() {
+        guard let registry else { return }
+        devices = registry.devices
+        maximumDevices = registry.maximumDevices
+        invitationPending = registry.isPending
+        if let endpoint, let rootURL {
+            pairingPayload = registry.displayedPayload(host: endpoint.host, pin: endpoint.pin, rootName: rootURL.lastPathComponent)
+        }
+    }
+
+    func newInvitation() throws {
+        try trackKeychainAuthorization { try requireRegistry().newInvitation() }
+        refreshDevices()
+    }
+
+    func setMaximumDevices(_ value: Int) throws {
+        try trackKeychainAuthorization { try requireRegistry().setMaximumDevices(value) }
+        refreshDevices()
+    }
+
+    func revokeDevice(_ id: String) throws {
+        try trackKeychainAuthorization { try requireRegistry().revoke(id) }
+        gateway?.disconnect(id)
+        refreshDevices()
+    }
+
+    private func trackKeychainAuthorization<T>(_ operation: () throws -> T) throws -> T {
+        do { return try operation() }
+        catch {
+            keychainRecoveryNeeded = keychainRecoveryNeeded || PairingKeychain.isAuthorizationError(error)
+            throw error
+        }
+    }
 
     func start(rootURL: URL) async throws {
         stop()
+        logger.info("Sharing startup requested")
         let launchID = generation
-        let root = rootURL
-        let task = Task { @MainActor in
-            try await launch(rootURL: root, launchID: launchID)
-        }
+        let task = Task { @MainActor in try await launch(rootURL: rootURL, launchID: launchID) }
         launchTask = task
-        try await task.value
+        do {
+            try await task.value
+            if generation == launchID {
+                launchTask = nil
+                keychainRecoveryNeeded = false
+            }
+        } catch {
+            logFailure(error, operation: "start sharing")
+            keychainRecoveryNeeded = keychainRecoveryNeeded || PairingKeychain.isAuthorizationError(error)
+            if generation == launchID { stop() }
+            throw error
+        }
+    }
+
+    func retryKeychainAccess() async throws {
+        let restoredRegistry = try await Task.detached(priority: .userInitiated) {
+            let registry = try DeviceRegistry()
+            _ = try PairingKeychain.load("mac-server-key-v1")
+            return registry
+        }.value
+        registry = restoredRegistry
+        registryError = nil
+        keychainRecoveryNeeded = false
+        status = "钥匙串访问已恢复；请重新开启共享。"
+        refreshDevices()
+        logger.info("Keychain access confirmed")
     }
 
     private func launch(rootURL: URL, launchID: UUID) async throws {
+        let registry = try requireRegistry()
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: rootURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw DufsError.invalidRoot
         }
-
         status = "正在准备安全共享…"
         let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/dufs-helper")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw DufsError.missingDufs }
-        guard let openssl = ["/usr/bin/openssl", "/opt/local/bin/openssl", "/opt/homebrew/bin/openssl", "/usr/local/bin/openssl"].first(where: FileManager.default.isExecutableFile(atPath:)) else {
-            throw DufsError.missingOpenSSL
-        }
         guard let address = Self.activeIPv4Address() else { throw DufsError.noNetworkAddress }
-
         let directory = try Self.privateDirectory()
         sessionDirectory = directory
-        var childProcessStarted = false
+        var childStarted = false
+        var createdIndex: VideoIndex?
         defer {
-            if !childProcessStarted {
-                Self.removePrivateDirectory(directory)
-                if sessionDirectory == directory { sessionDirectory = nil }
+            if !childStarted {
+                if let createdIndex { createdIndex.stop { Self.removePrivateDirectory(directory) } }
+                else { Self.removePrivateDirectory(directory) }
+                if sessionDirectory == directory { sessionDirectory = nil; videoIndex = nil }
             }
         }
-        let certificate = directory.appendingPathComponent("server.pem")
-        let key = directory.appendingPathComponent("server-key.pem")
+        let identity = try ServerIdentity.prepare(in: directory, address: address)
+        let backendCredential = try DeviceRegistry.Credential.make()
         let config = directory.appendingPathComponent("dufs.yaml")
-        let pathPrefix = "/" + (try Self.randomHex(bytes: 16))
-        let username = try Self.randomHex(bytes: 16)
-        let credential = try Self.randomHex(bytes: 32)
-
-        try Self.generateCertificate(openssl: openssl, address: address, certificate: certificate, key: key)
-        try Self.writeSecureConfig("auth:\n  - \"\(username):\(credential)@/:ro\"\n", to: config)
-        let certificateHash = try Self.certificateSHA256(openssl: openssl, certificate: certificate)
-        let port = try Self.availablePort(address: address)
-
-        let child = Process()
-        child.executableURL = executable
-        child.arguments = ["--config", config.path, "--bind", address, "--port", String(port), "--path-prefix", pathPrefix,
-                          "--tls-cert", certificate.path, "--tls-key", key.path, rootURL.path]
-        let nullDevice = FileHandle(forWritingAtPath: "/dev/null")!
-        child.standardOutput = nullDevice
-        child.standardError = nullDevice
-        child.standardInput = FileHandle(forReadingAtPath: "/dev/null")!
-        child.terminationHandler = { [weak self] _ in
-            Self.removePrivateDirectory(directory)
+        try Self.writeSecureConfig("auth:\n  - \"\(backendCredential.username):\(backendCredential.password)@/:ro\"\n", to: config)
+        let indexPayload = PairingPayload(serviceID: registry.serviceID, host: address, port: registry.port,
+                                          pathPrefix: registry.pathPrefix, certificateSHA256: identity.publicKeySHA256,
+                                          username: backendCredential.username, credential: backendCredential.password,
+                                          rootName: rootURL.lastPathComponent, version: 2)
+        let assets = directory.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let index = VideoIndex(root: rootURL, assets: assets, payload: indexPayload) { [weak self] message in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == launchID else { return }
-                if self.sessionDirectory == directory { self.sessionDirectory = nil }
-                self.pairingPayload = nil
-                self.rootURL = nil
-                self.process = nil
-                self.status = "服务已停止"
+                self.stop()
+                self.status = message + "；请重新开启共享。"
+                self.logger.error("Video index update failed: \(message, privacy: .private)")
+            }
+        }
+        createdIndex = index
+        videoIndex = index
+        status = "正在建立视频目录索引…"
+        try await index.start()
+        try Task.checkCancellation()
+        guard generation == launchID else { throw DufsError.stoppedDuringStart }
+        let backendPort = try Self.availablePort(address: "127.0.0.1")
+        let child = Process()
+        child.executableURL = executable
+        child.arguments = ["--config", config.path, "--bind", "127.0.0.1", "--port", String(backendPort),
+                           "--path-prefix", registry.pathPrefix, rootURL.path]
+        let outputPipe = Pipe()
+        let childLogger = logger
+        outputPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { childLogger.info("dufs: \(text, privacy: .private)") }
+        }
+        child.standardOutput = outputPipe
+        child.standardError = outputPipe
+        child.standardInput = FileHandle(forReadingAtPath: "/dev/null")
+        child.terminationHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == launchID else { return }
+                self.stop()
+                self.status = "文件服务已停止"
             }
         }
         try child.run()
-        childProcessStarted = true
+        childStarted = true
         process = child
-        let newServiceID = UUID()
         status = "正在启动文件服务…"
-
-        let payload = PairingPayload(serviceID: newServiceID, host: address, port: port, pathPrefix: pathPrefix,
-                                     certificateSHA256: certificateHash, username: username, credential: credential,
-                                     rootName: rootURL.lastPathComponent)
-        do {
-            try await Self.waitUntilReachable(payload: payload, process: child)
-        } catch {
-            if generation == launchID { stop() }
-            throw error
-        }
+        try await Self.waitUntilReachable(port: backendPort, prefix: registry.pathPrefix, credential: backendCredential, process: child)
+        try Task.checkCancellation()
         guard generation == launchID, child.isRunning else { throw DufsError.stoppedDuringStart }
+        let port = try Self.availablePort(address: address, preferred: registry.port)
+        try registry.setPort(port)
+        let gateway = PairingGateway(registry: registry, identity: identity, address: address, rootName: rootURL.lastPathComponent,
+                                    backendPort: UInt16(backendPort), backendCredential: backendCredential,
+                                    indexDirectory: assets.appendingPathComponent(VideoCatalog.assetsPath.last!, isDirectory: true),
+                                    indexPayload: indexPayload, onChange: { [weak self] in
+            Task { @MainActor [weak self] in self?.refreshDevices() }
+        }, onFailure: { [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == launchID else { return }
+                self.stop()
+                self.status = message
+                self.logger.error("Pairing gateway failed: \(message, privacy: .private)")
+            }
+        })
+        self.gateway = gateway
+        try await gateway.start()
+        try Task.checkCancellation()
+        guard generation == launchID, child.isRunning else { throw DufsError.stoppedDuringStart }
+        endpoint = (address, identity.publicKeySHA256)
         self.rootURL = rootURL
-        pairingPayload = payload
+        refreshDevices()
         status = "正在共享：\(rootURL.lastPathComponent)"
+        logger.info("Sharing started")
     }
 
-    func stop() {
+    func stop(completion: @escaping @MainActor @Sendable () -> Void = {}) {
+        let wasActive = process != nil || gateway != nil || launchTask != nil || pairingPayload != nil
         generation = UUID()
         launchTask?.cancel()
         launchTask = nil
         pairingPayload = nil
         rootURL = nil
+        endpoint = nil
         let stoppedProcess = process
         let stoppedDirectory = sessionDirectory
+        let stoppedIndex = videoIndex
+        let stoppedGateway = gateway
         process = nil
         sessionDirectory = nil
-        if let stoppedProcess, stoppedProcess.isRunning {
-            stoppedProcess.terminate()
-        } else if let stoppedDirectory {
-            Self.removePrivateDirectory(stoppedDirectory)
+        videoIndex = nil
+        gateway = nil
+        let finish: @Sendable () -> Void = {
+            let terminateAndFinish: @Sendable () -> Void = {
+                let removeDirectory: @Sendable () -> Void = {
+                    if let stoppedDirectory { Self.removePrivateDirectory(stoppedDirectory) }
+                    Task { @MainActor in completion() }
+                }
+                guard let stoppedProcess, stoppedProcess.isRunning else {
+                    removeDirectory()
+                    return
+                }
+                stoppedProcess.terminate()
+                DispatchQueue.global(qos: .utility).async {
+                    stoppedProcess.waitUntilExit()
+                    removeDirectory()
+                }
+            }
+            if let stoppedIndex { stoppedIndex.stop(cleanup: terminateAndFinish) }
+            else { terminateAndFinish() }
         }
+        if let stoppedGateway { stoppedGateway.stop(completion: finish) } else { finish() }
         status = "已停止"
+        if wasActive { logger.info("Sharing stopped") }
     }
 
     private enum DufsError: LocalizedError {
-        case invalidRoot, missingDufs, missingOpenSSL, noNetworkAddress, certificateFailed, configFailed, randomFailed, noPort, serverDidNotStart, stoppedDuringStart
+        case invalidRoot, missingDufs, noNetworkAddress, configFailed, noPort, serverDidNotStart, stoppedDuringStart
         var errorDescription: String? {
             switch self {
-            case .invalidRoot: return "请选择一个存在的文件夹。"
-            case .missingDufs: return "应用内的 dufs 文件服务缺失或不可执行。"
-            case .missingOpenSSL: return "在 MacPorts、Homebrew 或系统目录中找不到 OpenSSL。"
-            case .noNetworkAddress: return "当前没有可用的私有局域网 Wi-Fi 或以太网 IPv4 地址。"
-            case .certificateFailed: return "无法生成本地 TLS 证书。"
-            case .configFailed: return "无法安全写入 dufs 配置。"
-            case .randomFailed: return "无法生成安全的配对凭据。"
-            case .noPort: return "无法分配可用的本地端口。"
-            case .serverDidNotStart: return "dufs 文件服务未能启动。"
-            case .stoppedDuringStart: return "共享服务启动期间已停止。"
+            case .invalidRoot: "请选择一个存在的文件夹。"
+            case .missingDufs: "应用内的 dufs 文件服务缺失或不可执行。"
+            case .noNetworkAddress: "当前没有可用的私有局域网 Wi-Fi 或以太网 IPv4 地址。"
+            case .configFailed: "无法安全写入 dufs 配置。"
+            case .noPort: "无法分配可用的本地端口。"
+            case .serverDidNotStart: "dufs 文件服务未能启动。"
+            case .stoppedDuringStart: "共享服务启动期间已停止。"
             }
         }
     }
@@ -160,60 +295,6 @@ final class DufsService: ObservableObject {
         } catch { throw DufsError.configFailed }
     }
 
-    private static func generateCertificate(openssl: String, address: String, certificate: URL, key: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: openssl)
-        process.arguments = ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key.path]
-        process.standardOutput = FileHandle(forWritingAtPath: "/dev/null")
-        process.standardError = FileHandle(forWritingAtPath: "/dev/null")
-        do {
-            try process.run(); process.waitUntilExit()
-            guard process.terminationStatus == 0 else { throw DufsError.certificateFailed }
-            try Self.createSelfSignedCertificate(openssl: openssl, address: address, key: key, certificate: certificate)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
-        } catch { throw DufsError.certificateFailed }
-    }
-
-    private static func createSelfSignedCertificate(openssl: String, address: String, key: URL, certificate: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: openssl)
-        process.arguments = ["req", "-new", "-x509", "-key", key.path, "-out", certificate.path, "-days", "30",
-                             "-subj", "/CN=nearview", "-addext", "subjectAltName=IP:\(address)",
-                             "-addext", "extendedKeyUsage=serverAuth", "-addext", "keyUsage=digitalSignature",
-                             "-addext", "basicConstraints=critical,CA:TRUE"]
-        process.standardOutput = FileHandle(forWritingAtPath: "/dev/null")
-        process.standardError = FileHandle(forWritingAtPath: "/dev/null")
-        do {
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { throw DufsError.certificateFailed }
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: certificate.path)
-        } catch { throw DufsError.certificateFailed }
-    }
-
-    private static func certificateSHA256(openssl: String, certificate: URL) throws -> String {
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: openssl)
-        process.arguments = ["x509", "-in", certificate.path, "-noout", "-fingerprint", "-sha256"]
-        process.standardOutput = output
-        process.standardError = FileHandle(forWritingAtPath: "/dev/null")
-        do {
-            try process.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0, let text = String(data: data, encoding: .utf8),
-                  let value = text.split(separator: "=").last else { throw DufsError.certificateFailed }
-            return value.filter { $0.isHexDigit }.lowercased()
-        } catch { throw DufsError.certificateFailed }
-    }
-
-    private static func randomHex(bytes: Int) throws -> String {
-        var data = Data(count: bytes)
-        let status = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, bytes, $0.baseAddress!) }
-        guard status == errSecSuccess else { throw DufsError.randomFailed }
-        return data.map { String(format: "%02x", $0) }.joined()
-    }
 
     private static func activeIPv4Address() -> String? {
         var interfaces: UnsafeMutablePointer<ifaddrs>?
@@ -245,18 +326,24 @@ final class DufsService: ObservableObject {
             (octets[0] == 192 && octets[1] == 168)
     }
 
-    private static func availablePort(address: String) throws -> Int {
+    private static func availablePort(address: String, preferred: Int? = nil) throws -> Int {
+        if let preferred, !(1...65_535).contains(preferred) { throw DufsError.noPort }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw DufsError.noPort }
         defer { close(fd) }
+        var reuse: CInt = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<CInt>.size)) == 0 else { throw DufsError.noPort }
         var socketAddress = sockaddr_in()
         socketAddress.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         socketAddress.sin_family = sa_family_t(AF_INET)
         socketAddress.sin_addr = in_addr(s_addr: inet_addr(address))
-        socketAddress.sin_port = 0
-        guard withUnsafePointer(to: &socketAddress, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 else {
-            throw DufsError.noPort
+        func bindPort(_ port: Int) -> CInt {
+            socketAddress.sin_port = UInt16(port).bigEndian
+            return withUnsafePointer(to: &socketAddress) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
         }
+        var result = bindPort(preferred ?? 0)
+        if result != 0, preferred != nil, errno == EADDRINUSE { result = bindPort(0) }
+        guard result == 0 else { throw DufsError.noPort }
         var actual = sockaddr_in()
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         guard withUnsafeMutablePointer(to: &actual, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }) == 0 else {
@@ -265,10 +352,11 @@ final class DufsService: ObservableObject {
         return Int(UInt16(bigEndian: actual.sin_port))
     }
 
-    private static func waitUntilReachable(payload: PairingPayload, process: Process) async throws {
-        guard let url = payload.baseURL else { throw DufsError.serverDidNotStart }
-        let session = URLSession(configuration: .ephemeral,
-                                 delegate: PinnedSessionDelegate(pin: payload.certificateSHA256, origin: url), delegateQueue: nil)
+    private static func waitUntilReachable(port: Int, prefix: String, credential: DeviceRegistry.Credential, process: Process) async throws {
+        guard let url = URL(string: "http://127.0.0.1:\(port)\(prefix)/") else { throw DufsError.serverDidNotStart }
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         for _ in 0..<40 {
             try Task.checkCancellation()
@@ -276,7 +364,7 @@ final class DufsService: ObservableObject {
             var request = URLRequest(url: url)
             request.httpMethod = "HEAD"
             request.timeoutInterval = 1
-            request.setValue("Basic \(Data("\(payload.username):\(payload.credential)".utf8).base64EncodedString())", forHTTPHeaderField: "Authorization")
+            request.setValue("Basic \(Data("\(credential.username):\(credential.password)".utf8).base64EncodedString())", forHTTPHeaderField: "Authorization")
             if let (_, response) = try? await session.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200 { return }
             try await Task.sleep(for: .milliseconds(250))
         }
