@@ -1,0 +1,176 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="llc2214926/mac-ios-stream"
+BRANCH="master"
+VERSION="0.3.1"
+BUILD_NUMBER="6"
+TAG="v${VERSION}-preview.2"
+OUTPUT="$ROOT/build/release/packages/$TAG"
+LOG_DIR="$ROOT/build/release/logs"
+MAC_ZIP="$OUTPUT/Nearview-${VERSION}-preview.2-macOS-arm64-unsigned.zip"
+IOS_IPA="$OUTPUT/Nearview-${VERSION}-preview.2-iOS-arm64-unsigned.ipa"
+LICENSES_ZIP="$OUTPUT/Nearview-${VERSION}-third-party-licenses.zip"
+SUMS="$OUTPUT/SHA256SUMS.txt"
+NOTES="$OUTPUT/RELEASE-NOTES.txt"
+BUILD_ONLY=false
+
+fail() { printf '发布已停止：%s\n' "$*" >&2; exit 1; }
+case "${1:-}" in
+    "") ;;
+    --build-only) BUILD_ONLY=true ;;
+    *) fail '用法：publish-unsigned-app-preview.sh [--build-only]' ;;
+esac
+cd "$ROOT"
+
+for tool in xcodebuild ditto shasum codesign lipo unzip git; do
+    command -v "$tool" >/dev/null 2>&1 || fail "缺少命令：$tool"
+done
+[[ "$(git branch --show-current)" == "$BRANCH" ]] || fail "请切换到 $BRANCH 分支"
+git diff --quiet || fail '存在已跟踪的未提交修改；请先检查并提交'
+git diff --cached --quiet || fail '存在已暂存但未提交的修改；请先检查并提交'
+other_untracked="$(git ls-files --others --exclude-standard | grep -Ev '^(\.pi/|BuildSupport/publish-unsigned-app-preview\.sh$)' || true)"
+[[ -z "$other_untracked" ]] || fail "发现未跟踪文件；请先检查：$other_untracked"
+git rev-parse --verify origin/master >/dev/null 2>&1 || fail '缺少 origin/master；请先刷新远端分支'
+git merge-base --is-ancestor origin/master HEAD || fail '本地 master 与远端 master 已分叉，请先同步'
+
+changed_paths="$(git diff --name-only origin/master...HEAD)"
+if printf '%s\n' "$changed_paths" | grep -Ei '(^|/)(tests?|verification|fixtures?)(/|$)|(^|/)[^/]*(test|spec)[^/]*\.(swift|m|mm|h|json|py|sh)$'; then
+    fail '待发布提交包含测试代码；请排除测试改动'
+fi
+
+mkdir -p "$OUTPUT" "$LOG_DIR"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/nearview-unsigned-${TAG}.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+
+build_archive() {
+    local platform="$1" scheme="$2" destination="$3"
+    local archive="$STAGE/$platform.xcarchive"
+    local derived="$STAGE/DerivedData-$platform"
+    local log="$LOG_DIR/$TAG-$platform.log"
+    printf '构建 %s Release（无分发签名），日志：%s\n' "$scheme" "$log"
+    if ! xcodebuild archive \
+        -project "$ROOT/Nearview.xcodeproj" \
+        -scheme "$scheme" \
+        -configuration Release \
+        -destination "$destination" \
+        -archivePath "$archive" \
+        -derivedDataPath "$derived" \
+        MARKETING_VERSION="$VERSION" \
+        CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+        ARCHS=arm64 \
+        CODE_SIGNING_ALLOWED=NO \
+        CODE_SIGNING_REQUIRED=NO \
+        CODE_SIGN_IDENTITY='' \
+        DEVELOPMENT_TEAM='' \
+        archive >"$log" 2>&1; then
+        grep -E ' error:| warning:|ARCHIVE FAILED|BUILD FAILED' "$log" | tail -60 || true
+        fail "$scheme 构建失败；请查看 $log"
+    fi
+    grep -E ' error:| warning:|ARCHIVE SUCCEEDED|BUILD SUCCEEDED' "$log" | tail -30 || true
+}
+
+build_archive ios 'Nearview iOS' 'generic/platform=iOS'
+build_archive mac 'Nearview Mac' 'generic/platform=macOS'
+
+IOS_APP="$STAGE/ios.xcarchive/Products/Applications/Nearview iOS.app"
+MAC_APP="$STAGE/mac.xcarchive/Products/Applications/Nearview Mac.app"
+[[ -d "$IOS_APP" && -d "$MAC_APP" ]] || fail 'Xcode Archive 中缺少 iOS 或 Mac App'
+[[ ! -e "$IOS_APP/embedded.mobileprovision" ]] || fail 'iOS Archive 意外包含 provisioning profile'
+[[ -f "$IOS_APP/Frameworks/MobileVLCKit.framework/MobileVLCKit" ]] || fail 'iOS App 缺少 MobileVLCKit'
+[[ -f "$MAC_APP/Contents/MacOS/dufs-helper" ]] || fail 'Mac App 缺少 dufs helper'
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$IOS_APP/Info.plist")" == 'app.nearview.ios' ]] || fail 'iOS Bundle ID 不匹配'
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$IOS_APP/Info.plist")" == "$VERSION" ]] || fail 'iOS App 版本不匹配'
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$IOS_APP/Info.plist")" == "$BUILD_NUMBER" ]] || fail 'iOS App build number 不匹配'
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$MAC_APP/Contents/Info.plist")" == 'app.nearview.mac' ]] || fail 'Mac Bundle ID 不匹配'
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$MAC_APP/Contents/Info.plist")" == "$VERSION" ]] || fail 'Mac App 版本不匹配'
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$MAC_APP/Contents/Info.plist")" == "$BUILD_NUMBER" ]] || fail 'Mac App build number 不匹配'
+lipo -verify_arch arm64 "$IOS_APP/Nearview iOS" >/dev/null || fail 'iOS App 缺少 arm64 可执行文件'
+lipo -verify_arch arm64 "$MAC_APP/Contents/MacOS/Nearview Mac" >/dev/null || fail 'Mac App 缺少 arm64 可执行文件'
+IOS_SIGNATURE="$(codesign -dv --verbose=2 "$IOS_APP" 2>&1 || true)"
+[[ "$IOS_SIGNATURE" == *'code object is not signed at all'* ]] || fail 'iOS App 并非无签名构建'
+MAC_SIGNATURE="$(codesign -dv --verbose=2 "$MAC_APP" 2>&1 || true)"
+[[ "$MAC_SIGNATURE" != *'Authority=Developer ID Application:'* ]] || fail 'Mac App 意外使用了 Developer ID 分发签名'
+
+PAYLOAD="$STAGE/ipa/Payload"
+mkdir -p "$PAYLOAD"
+ditto "$IOS_APP" "$PAYLOAD/Nearview iOS.app"
+rm -f "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES"
+ditto -c -k --sequesterRsrc --keepParent "$MAC_APP" "$MAC_ZIP"
+ditto -c -k --sequesterRsrc "$STAGE/ipa" "$IOS_IPA"
+ditto -c -k --sequesterRsrc "$ROOT/ThirdParty" "$LICENSES_ZIP"
+unzip -tq "$MAC_ZIP" || fail 'Mac ZIP 校验失败'
+unzip -tq "$IOS_IPA" || fail 'iOS IPA 校验失败'
+unzip -tq "$LICENSES_ZIP" || fail '第三方许可证包校验失败'
+unzip -Z1 "$IOS_IPA" | grep -Fq 'Payload/Nearview iOS.app/Frameworks/MobileVLCKit.framework/MobileVLCKit' || fail 'IPA 中缺少 MobileVLCKit.framework'
+unzip -Z1 "$IOS_IPA" | grep -Fq 'Payload/Nearview iOS.app/Info.plist' || fail 'IPA 中缺少 App Info.plist'
+
+cat >"$NOTES" <<EOF
+近映 ${VERSION}（build ${BUILD_NUMBER}）— 无签名测试预览版
+源码标签：${TAG}
+源码提交：$(git rev-parse HEAD)
+
+附件包含 Apple Silicon arm64 macOS App ZIP、无签名 iOS IPA、第三方许可证文本包及 SHA256 校验文件。两个 App 均以 Release 配置构建；未使用 Apple 分发签名身份，也未进行公证。
+
+重要限制：iOS IPA 未签名且没有 provisioning profile，不能直接安装到 iPhone；需使用 Xcode 和开发者签名重新签名。macOS App 没有 Developer ID 签名或公证，Gatekeeper 可能阻止打开；仅供测试，请勿作为正式发行版。
+
+MobileVLCKit 使用 LGPL 2.1。许可证文本随附件提供；分发方仍需自行确认 LGPL 对可替换/重新链接、对应源代码和许可告知的适用义务。
+EOF
+(
+    cd "$OUTPUT"
+    shasum -a 256 "$(basename "$MAC_ZIP")" "$(basename "$IOS_IPA")" "$(basename "$LICENSES_ZIP")" >"$(basename "$SUMS")"
+    shasum -a 256 -c "$(basename "$SUMS")"
+)
+printf '\n本地构建完成：\n'
+ls -lh "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES"
+printf 'IPA 内 provisioning profile：'
+if unzip -Z1 "$IOS_IPA" | grep -q 'embedded.mobileprovision'; then fail 'IPA 意外包含 provisioning profile'; else echo '无'; fi
+
+if [[ "$BUILD_ONLY" == true ]]; then
+    echo '仅构建模式：未创建标签、推送代码或发布 GitHub Release。'
+    exit 0
+fi
+
+for tool in gh awk; do
+    command -v "$tool" >/dev/null 2>&1 || fail "缺少命令：$tool"
+done
+HEAD_COMMIT="$(git rev-parse HEAD)"
+LOCAL_TAG_COMMIT=""
+if git show-ref --verify --quiet "refs/tags/$TAG"; then
+    LOCAL_TAG_COMMIT="$(git rev-parse "$TAG^{commit}")"
+    [[ "$LOCAL_TAG_COMMIT" == "$HEAD_COMMIT" ]] || fail "$TAG 已存在但指向其他提交"
+fi
+REMOTE_TAGS="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")" || fail '查询 GitHub 标签失败'
+REMOTE_TAG_COMMIT="$(printf '%s\n' "$REMOTE_TAGS" | awk -v tag="refs/tags/$TAG" '$2 == tag { sha = $1 } END { print sha }')"
+REMOTE_PEELED_COMMIT="$(printf '%s\n' "$REMOTE_TAGS" | awk -v tag="refs/tags/$TAG^{}" '$2 == tag { sha = $1 } END { print sha }')"
+if [[ -n "$REMOTE_TAG_COMMIT" ]]; then
+    [[ "${REMOTE_PEELED_COMMIT:-$REMOTE_TAG_COMMIT}" == "$HEAD_COMMIT" ]] || fail "$TAG 已在 GitHub 存在且指向其他提交"
+fi
+gh auth status >/dev/null 2>&1 || fail '请先运行 gh auth login 登录有发布权限的账号'
+ACTUAL_REPO="$(gh repo view "$REPO" --json nameWithOwner --jq .nameWithOwner)" || fail '无法确认 GitHub 仓库'
+[[ "$ACTUAL_REPO" == "$REPO" ]] || fail "GitHub 仓库不匹配：$ACTUAL_REPO"
+if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+    fail "$TAG 的 GitHub Release 已存在"
+fi
+
+printf '\n将为公开仓库 %s 发布 %s，并上传以下附件：\n' "$REPO" "$TAG"
+printf '  %s\n  %s\n  %s\n  %s\n  %s\n' "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES"
+echo '远端副作用：推送 master（如有未推送提交）、推送预览标签，并创建公开的 GitHub Pre-release。'
+echo 'iOS IPA 未签名，不可直接安装；Mac App 未经 Developer ID 签名或公证。'
+read -r -p '确认继续？输入 yes 才会推送并创建 Release：' confirmation
+[[ "$confirmation" == yes ]] || { echo '已取消；本地附件已生成，未推送或创建 Release。'; exit 0; }
+
+if [[ -z "$LOCAL_TAG_COMMIT" ]]; then
+    git tag -a "$TAG" -m "近映 ${TAG} 无签名 App 测试预览版" "$HEAD_COMMIT"
+fi
+git push origin "$BRANCH"
+if [[ -z "$REMOTE_TAG_COMMIT" ]]; then
+    git push origin "$TAG"
+fi
+gh release create "$TAG" "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES" \
+    --repo "$REPO" \
+    --verify-tag \
+    --prerelease \
+    --title "近映 ${VERSION}（无签名 App 测试预览）" \
+    --notes-file "$NOTES"
