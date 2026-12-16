@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MobileVLCKit
 import Network
+import OSLog
 import SwiftUI
 import UIKit
 
@@ -237,6 +238,11 @@ private final class PinnedVLCProxy: @unchecked Sendable {
     private let lengthLock = NSLock()
     private var length: Int64?
     private let clientQueue = DispatchQueue(label: "app.nearview.ios.vlc-clients")
+    private let memoryBuffer = PlaybackMemoryBuffer()
+    private let prefetchLock = NSLock()
+    private var prefetchTask: Task<Void, Never>?
+    private var prefetchID: UUID?
+    private var prefetchStopped = false
     private var stopped = false
 
     init(originURL: URL, payload: PairingPayload,
@@ -277,6 +283,8 @@ private final class PinnedVLCProxy: @unchecked Sendable {
     }
 
     func stop() {
+        stopPrefetch()
+        memoryBuffer.clear()
         clientQueue.async { [self] in
             guard !stopped else { return }
             stopped = true
@@ -312,47 +320,69 @@ private final class PinnedVLCProxy: @unchecked Sendable {
                 return
             }
             let bounds = try byteRange(request.headers["range"], length: size)
-            var remote = URLRequest(url: originURL)
-            remote.httpMethod = "GET"
-            remote.setValue(auth, forHTTPHeaderField: "Authorization")
-            remote.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            remote.setValue("bytes=\(bounds.lower)-\(bounds.upper)", forHTTPHeaderField: "Range")
-            remote.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
-            let (bytes, remoteResponse) = try await session.bytes(for: remote)
-            guard let http = remoteResponse as? HTTPURLResponse, http.url == originURL else {
-                throw VLCProxyError.invalidRemoteResponse
-            }
-            let expected = bounds.upper - bounds.lower + 1
-            guard http.statusCode == 206,
-                  http.value(forHTTPHeaderField: "Content-Range") == "bytes \(bounds.lower)-\(bounds.upper)/\(size)",
-                  http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == expected,
-                  http.value(forHTTPHeaderField: "Content-Encoding") == nil ||
-                    http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() == "identity" else {
-                throw http.statusCode == 206 ? VLCProxyError.invalidRange : VLCProxyError.remoteStatus(http.statusCode)
-            }
             let partial = request.headers["range"] != nil
             let status = partial ? 206 : 200
             let range = partial ? "bytes \(bounds.lower)-\(bounds.upper)/\(size)" : nil
+            let expected = bounds.upper - bounds.lower + 1
             try await response(status, length: expected, range: range, connection)
             hasResponded = true
-            var buffer = Data()
-            buffer.reserveCapacity(64 * 1_024)
-            var read: Int64 = 0
-            for try await byte in bytes {
+            var cursor = bounds.lower
+            while cursor <= bounds.upper {
                 try Task.checkCancellation()
-                buffer.append(byte)
-                read += 1
-                if buffer.count == 64 * 1_024 {
-                    try await send(buffer, connection)
-                    recordTransfer(buffer.count)
-                    buffer.removeAll(keepingCapacity: true)
+                if let cached = memoryBuffer.read(from: cursor, through: bounds.upper) {
+                    try await send(cached, connection)
+                    cursor += Int64(cached.count)
+                    continue
                 }
+                cancelPrefetch()
+                let fetchUpper = bounds.upper
+                var remote = URLRequest(url: originURL)
+                remote.httpMethod = "GET"
+                remote.setValue(auth, forHTTPHeaderField: "Authorization")
+                remote.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                remote.setValue("bytes=\(cursor)-\(fetchUpper)", forHTTPHeaderField: "Range")
+                remote.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+                let (bytes, remoteResponse) = try await session.bytes(for: remote)
+                guard let http = remoteResponse as? HTTPURLResponse, http.url == originURL else {
+                    throw VLCProxyError.invalidRemoteResponse
+                }
+                let fetchedLength = fetchUpper - cursor + 1
+                let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+                guard http.statusCode == 206,
+                      http.value(forHTTPHeaderField: "Content-Range") == "bytes \(cursor)-\(fetchUpper)/\(size)",
+                      http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == fetchedLength,
+                      encoding == nil || encoding == "identity" else {
+                    throw http.statusCode == 206 ? VLCProxyError.invalidRange : VLCProxyError.remoteStatus(http.statusCode)
+                }
+                var buffer = Data()
+                buffer.reserveCapacity(64 * 1_024)
+                var fetched: Int64 = 0
+                for try await byte in bytes {
+                    buffer.append(byte)
+                    if buffer.count == 64 * 1_024 {
+                        try Task.checkCancellation()
+                        guard fetched + Int64(buffer.count) <= fetchedLength else { throw VLCProxyError.invalidRange }
+                        let chunkOffset = cursor + fetched
+                        try await send(buffer, connection)
+                        guard storeCacheData(buffer, at: chunkOffset) else { return }
+                        recordTransfer(buffer.count)
+                        fetched += Int64(buffer.count)
+                        buffer.removeAll(keepingCapacity: true)
+                    }
+                }
+                if !buffer.isEmpty {
+                    try Task.checkCancellation()
+                    guard fetched + Int64(buffer.count) <= fetchedLength else { throw VLCProxyError.invalidRange }
+                    let chunkOffset = cursor + fetched
+                    try await send(buffer, connection)
+                    guard storeCacheData(buffer, at: chunkOffset) else { return }
+                    recordTransfer(buffer.count)
+                    fetched += Int64(buffer.count)
+                }
+                guard fetched == fetchedLength else { throw VLCProxyError.shortRead }
+                cursor += fetched
             }
-            if !buffer.isEmpty {
-                try await send(buffer, connection)
-                recordTransfer(buffer.count)
-            }
-            guard read == expected else { throw VLCProxyError.shortRead }
+            startPrefetch(from: bounds.upper + 1, length: size)
         } catch {
             guard !Task.isCancelled else { connection.cancel(); return }
             onError(error)
@@ -365,6 +395,102 @@ private final class PinnedVLCProxy: @unchecked Sendable {
                 try? await response(status, length: 0, range: contentRange, connection)
             }
         }
+    }
+
+    private func startPrefetch(from lower: Int64, length: Int64) {
+        prefetchLock.lock()
+        guard !prefetchStopped, prefetchTask == nil, lower < length,
+              memoryBuffer.read(from: lower, through: lower) == nil else {
+            prefetchLock.unlock()
+            return
+        }
+        let id = UUID()
+        prefetchID = id
+        prefetchTask = Task { [weak self] in
+            guard let self else { return }
+            await self.prefetch(from: lower, length: length)
+            self.finishPrefetch(id)
+        }
+        prefetchLock.unlock()
+    }
+
+    private func finishPrefetch(_ id: UUID) {
+        prefetchLock.lock()
+        defer { prefetchLock.unlock() }
+        guard prefetchID == id else { return }
+        prefetchID = nil
+        prefetchTask = nil
+    }
+
+    private func cancelPrefetch() {
+        prefetchLock.lock()
+        let task = prefetchTask
+        prefetchTask = nil
+        prefetchID = nil
+        prefetchLock.unlock()
+        task?.cancel()
+    }
+
+    private func stopPrefetch() {
+        prefetchLock.lock()
+        prefetchStopped = true
+        let task = prefetchTask
+        prefetchTask = nil
+        prefetchID = nil
+        prefetchLock.unlock()
+        task?.cancel()
+    }
+
+    private func storeCacheData(_ data: Data, at offset: Int64) -> Bool {
+        prefetchLock.lock()
+        defer { prefetchLock.unlock() }
+        guard !prefetchStopped else { return false }
+        memoryBuffer.store(data, at: offset)
+        return true
+    }
+
+    private func prefetch(from lower: Int64, length: Int64) async {
+        let (end, overflow) = lower.addingReportingOverflow(Int64(PlaybackMemoryBuffer.capacity) - 1)
+        let upper = min(length - 1, overflow ? length - 1 : end)
+        var request = URLRequest(url: originURL)
+        request.httpMethod = "GET"
+        request.setValue(auth, forHTTPHeaderField: "Authorization")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("bytes=\(lower)-\(upper)", forHTTPHeaderField: "Range")
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse, http.url == originURL else { return }
+            let expected = upper - lower + 1
+            let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+            guard http.statusCode == 206,
+                  http.value(forHTTPHeaderField: "Content-Range") == "bytes \(lower)-\(upper)/\(length)",
+                  http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == expected,
+                  encoding == nil || encoding == "identity" else { return }
+            var buffer = Data()
+            buffer.reserveCapacity(64 * 1_024)
+            var received: Int64 = 0
+            for try await byte in bytes {
+                buffer.append(byte)
+                if buffer.count == 64 * 1_024 {
+                    try Task.checkCancellation()
+                    guard received + Int64(buffer.count) <= expected else { return }
+                    let offset = lower + received
+                    guard storeCacheData(buffer, at: offset) else { return }
+                    recordTransfer(buffer.count)
+                    received += Int64(buffer.count)
+                    buffer.removeAll(keepingCapacity: true)
+                }
+            }
+            if !buffer.isEmpty {
+                try Task.checkCancellation()
+                guard received + Int64(buffer.count) <= expected else { return }
+                guard storeCacheData(buffer, at: lower + received) else { return }
+                recordTransfer(buffer.count)
+                received += Int64(buffer.count)
+            }
+            guard received == expected else { return }
+        } catch { }
     }
 
     private func contentLength() async throws -> Int64 {
@@ -468,21 +594,39 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         return true
     }
 
-    private let proxy: PinnedVLCProxy
+    private let proxy: PinnedVLCProxy?
+    private let localURL: URL?
     private let onError: @Sendable (Error) -> Void
+    private let logger = Logger(subsystem: "app.nearview.ios", category: "vlc-playback")
     private let drawable = UIView()
     private weak var inlineContainer: UIView?
     private weak var fullscreenContainer: UIView?
     private var timer: Timer?
     private var didReportError = false
+    private var didSelectVideoTrack = false
+    private var didLogVideoOutput = false
 
     init(originURL: URL, payload: PairingPayload,
          onError: @escaping @Sendable (Error) -> Void,
          onTransferRate: @escaping @Sendable (Double) -> Void) throws {
         proxy = try PinnedVLCProxy(originURL: originURL, payload: payload,
                                    onError: onError, onTransferRate: onTransferRate)
+        localURL = nil
         self.onError = onError
         super.init()
+        configurePlayer()
+    }
+
+    init(localURL: URL, onError: @escaping @Sendable (Error) -> Void,
+         onTransferRate: @escaping @Sendable (Double) -> Void) {
+        proxy = nil
+        self.localURL = localURL
+        self.onError = onError
+        super.init()
+        configurePlayer()
+    }
+
+    private func configurePlayer() {
         drawable.backgroundColor = .black
         player.drawable = drawable
         player.delegate = self
@@ -490,11 +634,20 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
     func start() async throws {
         do {
-            let url = try await proxy.start()
+            let url: URL
+            if let proxy {
+                url = try await proxy.start()
+            } else if let localURL {
+                url = localURL
+            } else {
+                throw VLCProxyError.invalidRemoteResponse
+            }
             try Task.checkCancellation()
             let media = VLCMedia(url: url)
-            media.addOption(":network-caching=500")
-            media.addOption(":http-continuous")
+            if proxy != nil {
+                media.addOption(":network-caching=500")
+                media.addOption(":http-continuous")
+            }
             player.media = media
             player.play()
             status = "正在加载 MKV…"
@@ -560,7 +713,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         timer?.invalidate()
         timer = nil
         player.delegate = nil
-        proxy.stop()
+        proxy?.stop()
         player.stop()
         player.drawable = nil
         drawable.removeFromSuperview()
@@ -582,9 +735,25 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         currentTime = max(0, Double(player.time.intValue) / 1_000)
         duration = max(0, Double(player.media?.length.intValue ?? 0) / 1_000)
         isPlaying = player.isPlaying
+        if !didSelectVideoTrack, player.numberOfVideoTracks > 0, player.currentVideoTrackIndex < 0,
+           let track = player.videoTrackIndexes.compactMap({ ($0 as? NSNumber)?.int32Value }).first(where: { $0 >= 0 }) {
+            didSelectVideoTrack = true
+            logger.notice("VLC has video tracks but none selected; selecting track \(track)")
+            player.currentVideoTrackIndex = track
+        }
         switch player.state {
         case .opening, .buffering: status = "正在缓冲 MKV…"
-        case .playing: status = "正在播放 MKV"
+        case .playing:
+            if !didLogVideoOutput {
+                didLogVideoOutput = true
+                let size = player.videoSize
+                let tracks = player.numberOfVideoTracks
+                let selected = player.currentVideoTrackIndex
+                let output = player.hasVideoOut
+                let dimensions = "\(Int(size.width))x\(Int(size.height))"
+                logger.info("VLC video: tracks=\(tracks), selected=\(selected), output=\(output), size=\(dimensions)")
+            }
+            status = "正在播放 MKV"
         case .paused: status = "已暂停"
         case .ended: status = "播放完成"
         case .error:

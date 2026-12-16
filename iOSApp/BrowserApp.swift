@@ -8,7 +8,7 @@ import SwiftUI
 private typealias DirectoryEntry = VideoCatalog.Entry
 
 private enum BrowserError: LocalizedError {
-    case invalidPairing, invalidPath, invalidResponse, listingTooLarge, http(Int)
+    case invalidPairing, invalidPath, invalidResponse, listingTooLarge, http(Int), downloadHTTP(Int)
 
     var errorDescription: String? {
         switch self {
@@ -20,6 +20,8 @@ private enum BrowserError: LocalizedError {
         case .http(409): "Mac 的授权设备已达上限，请调高上限或断开已有设备后重试。"
         case .http(404): "视频索引不可用或目录已移除，请确认两端均已更新，并在 Mac 重新开启共享。"
         case .http(let status): "无法读取视频目录（HTTP \(status)），请确认 Mac 仍在共享。"
+        case .downloadHTTP(401): "Mac 拒绝了此设备的下载请求；请重新配对。"
+        case .downloadHTTP(let status): "下载视频失败（HTTP \(status)），请确认 Mac 仍在共享且文件仍存在。"
         }
     }
 }
@@ -75,6 +77,68 @@ private enum BrowserDiagnostics {
     }
 }
 
+private enum LocalVideoError: LocalizedError {
+    case invalidName, unavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidName: "本地视频文件名无效。"
+        case .unavailable: "本地视频不存在或无法播放。"
+        }
+    }
+}
+
+private enum LocalVideoStore {
+    static let folderName = "近映视频"
+
+    static func directory() throws -> URL {
+        let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                    appropriateFor: nil, create: true)
+        let directory = documents.appendingPathComponent(folderName, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    static func entries() throws -> [DirectoryEntry] {
+        try FileManager.default.contentsOfDirectory(at: directory(),
+                                                    includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+                                                    options: [.skipsHiddenFiles]).compactMap { url in
+            guard VideoCatalog.isVideo(url.lastPathComponent) else { return nil }
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+            return DirectoryEntry(name: url.lastPathComponent, isDirectory: false,
+                                  size: values.fileSize.map { UInt64(max(0, $0)) })
+        }
+    }
+
+    static func fileURL(named name: String) throws -> URL {
+        guard VideoCatalog.isVideo(name) else { throw LocalVideoError.invalidName }
+        let url = try directory().appendingPathComponent(name, isDirectory: false)
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw LocalVideoError.unavailable }
+        return url
+    }
+
+    static func destination(for name: String) throws -> URL {
+        guard VideoCatalog.isVideo(name) else { throw LocalVideoError.invalidName }
+        let directory = try directory()
+        let original = directory.appendingPathComponent(name, isDirectory: false)
+        guard FileManager.default.fileExists(atPath: original.path) else { return original }
+        let base = original.deletingPathExtension().lastPathComponent
+        let ext = original.pathExtension
+        var suffix = 2
+        while true {
+            let candidate = directory.appendingPathComponent("\(base) (\(suffix)).\(ext)", isDirectory: false)
+            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            suffix += 1
+        }
+    }
+
+    static func remove(named name: String) throws {
+        try FileManager.default.removeItem(at: fileURL(named: name))
+    }
+}
+
 @MainActor
 private final class BrowserModel: ObservableObject {
     @Published var payloadText = ""
@@ -90,10 +154,14 @@ private final class BrowserModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var isConnecting = false
     @Published private(set) var hasPairing = false
+    @Published private(set) var showingLocalVideos = false
+    @Published private(set) var isDownloading = false
+    @Published private(set) var downloadMessage: String?
 
     private var payload: PairingPayload?
     private var pinnedPlayer: PinnedAssetPlayer?
     private var playerStatus: AnyCancellable?
+    private var diagnosedPlayerItem: ObjectIdentifier?
     private var directoryTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var playbackID = UUID()
@@ -156,8 +224,8 @@ private final class BrowserModel: ObservableObject {
         payload = connected
         payloadText = connected.pairingCode ?? ""
         hasPairing = true
-        rootName = connected.rootName
         breadcrumbs = []
+        showingLocalVideos = false
         entries = []
         loadDirectory()
         startHeartbeat()
@@ -205,6 +273,10 @@ private final class BrowserModel: ObservableObject {
     }
 
     func open(_ entry: DirectoryEntry) {
+        if showingLocalVideos {
+            openLocal(entry)
+            return
+        }
         guard let payload,
               payload.url(pathComponents: breadcrumbs + [entry.name]) != nil else {
             errorMessage = BrowserError.invalidPath.localizedDescription
@@ -212,6 +284,7 @@ private final class BrowserModel: ObservableObject {
         }
         closePlayer()
         errorMessage = nil
+        if !isDownloading { downloadMessage = nil }
         if entry.isDirectory {
             breadcrumbs.append(entry.name)
             loadDirectory()
@@ -228,6 +301,11 @@ private final class BrowserModel: ObservableObject {
     func go(to depth: Int) {
         guard depth >= 0, depth <= breadcrumbs.count else { return }
         closePlayer()
+        if showingLocalVideos {
+            breadcrumbs = []
+            loadLocalVideos()
+            return
+        }
         breadcrumbs = Array(breadcrumbs.prefix(depth))
         loadDirectory()
     }
@@ -269,95 +347,23 @@ private final class BrowserModel: ObservableObject {
             errorMessage = "无法建立安全的播放连接。"
             return
         }
-        playerStatus = item.publisher(for: \.status)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self, weak item] value in
-                guard let self else { return }
-                switch value {
-                case .readyToPlay:
-                    self.status = "播放就绪"
-                case .failed:
-                    self.status = "播放失败"
-                    if let error = item?.error {
-                        self.errorMessage = BrowserDiagnostics.failureMessage(error)
-                        self.logFailure(error, operation: "playback")
-                    } else {
-                        self.errorMessage = "播放器报告失败，但没有提供系统错误详情。请重试，并检查文件格式与 Mac 共享。"
-                    }
-                    self.pinnedPlayer?.stop()
-                default:
-                    self.status = "正在加载视频…"
-                }
-            }
-    }
-
-    private func openVLCPlayer() {
-        guard let candidate = payload, let file = selectedFile,
-              let url = candidate.url(pathComponents: breadcrumbs + [file]) else {
-            errorMessage = BrowserError.invalidPath.localizedDescription
-            status = "播放失败"
-            return
-        }
-        playerStatus = nil
-        pinnedPlayer?.stop()
-        pinnedPlayer = nil
-        vlcPlayback?.stop()
-        vlcPlayback = nil
-        player = nil
-        let id = UUID()
-        playbackID = id
-        transferRate = 0
-        do {
-            let playback = try PinnedVLCPlayback(originURL: url, payload: candidate, onError: { [weak self] error in
-                Task { @MainActor [weak self] in
-                    guard let self, self.playbackID == id else { return }
-                    if PinnedVLCPlayback.requiresReauthorization(error) {
-                        self.reject(candidate)
-                        return
-                    }
-                    self.logFailure(error, operation: "MKV playback")
-                    self.errorMessage = BrowserDiagnostics.failureMessage(error)
-                    self.status = "播放失败"
-                    self.vlcPlayback?.stop()
-                }
-            }, onTransferRate: { [weak self] rate in
-                Task { @MainActor [weak self] in
-                    guard let self, self.playbackID == id else { return }
-                    self.transferRate = rate
-                }
-            })
-            vlcPlayback = playback
-            status = "正在加载视频…"
-            Task {
-                do {
-                    try await playback.start()
-                    guard playbackID == id else { playback.stop(); return }
-                    status = playback.status
-                } catch {
-                    guard playbackID == id else { playback.stop(); return }
-                    logFailure(error, operation: "start MKV playback")
-                    errorMessage = BrowserDiagnostics.failureMessage(error)
-                    status = "播放失败"
-                    playback.stop()
-                }
-            }
-        } catch {
-            logFailure(error, operation: "create MKV player")
-            errorMessage = BrowserDiagnostics.failureMessage(error)
-            status = "播放失败"
-        }
+        observePlayer(item)
     }
 
     private func loadDirectory() {
         directoryTask?.cancel()
         let path = breadcrumbs
         let id = connectionID
-        guard let candidate = payload else { return }
+        entries = []
+        guard let candidate = payload else {
+            isLoading = false
+            status = "未连接"
+            return
+        }
         directoryNeedsRetry = false
         isLoading = true
         status = "正在读取目录…"
         errorMessage = nil
-        entries = []
         directoryTask = Task {
             defer { if !Task.isCancelled, connectionID == id { isLoading = false } }
             do {
@@ -392,8 +398,8 @@ private final class BrowserModel: ObservableObject {
         guard connectionID == id else { return }
         let changedRoot = rootName != server.rootName
         try rememberEndpoint(endpoint.endpoint(host: endpoint.host, port: endpoint.port, rootName: server.rootName), replacing: candidate)
-        if changedRoot { go(to: 0) }
-        else if directoryNeedsRetry, !isLoading { loadDirectory() }
+        if changedRoot, !showingLocalVideos { go(to: 0) }
+        else if !showingLocalVideos, directoryNeedsRetry, !isLoading { loadDirectory() }
         if status == "等待 Mac 开启共享" { status = "已连接"; errorMessage = nil }
     }
 
@@ -419,26 +425,258 @@ private final class BrowserModel: ObservableObject {
 
     private func reject(_ candidate: PairingPayload) {
         guard matches(candidate) else { return }
+        let keepLocalVideos = showingLocalVideos
         connectionID = UUID()
         heartbeatTask?.cancel()
         directoryTask?.cancel()
-        closePlayer()
+        if !keepLocalVideos { closePlayer() }
         payload = nil
         hasPairing = false
         isLoading = false
-        entries = []
-        breadcrumbs = []
+        if keepLocalVideos { loadLocalVideos() }
+        else {
+            entries = []
+            breadcrumbs = []
+        }
         rootName = "近映"
-        status = "设备授权已失效"
-        errorMessage = "Mac 已断开此设备或替换了配对。请扫描新的配对码。"
+        status = keepLocalVideos ? "本地视频" : "设备授权已失效"
+        errorMessage = keepLocalVideos ? nil : "Mac 已断开此设备或替换了配对。请扫描新的配对码。"
         do { try PairingKeychain.delete(Self.profileAccount) }
         catch { logFailure(error, operation: "clear revoked pairing"); errorMessage = "设备授权已失效；" + BrowserDiagnostics.failureMessage(error) }
     }
 }
 
 extension BrowserModel {
+    func showVideos(local: Bool) {
+        guard showingLocalVideos != local else { return }
+        closePlayer()
+        showingLocalVideos = local
+        breadcrumbs = []
+        if local { loadLocalVideos() }
+        else { loadDirectory() }
+    }
+
+    func downloadSelected() {
+        guard !showingLocalVideos, !isDownloading, let candidate = payload,
+              let file = selectedFile, let url = candidate.url(pathComponents: breadcrumbs + [file]) else { return }
+        isDownloading = true
+        downloadMessage = "正在下载到本地…"
+        Task {
+            defer { isDownloading = false }
+            do {
+                let destination = try await download(candidate, from: url, named: file)
+                downloadMessage = "已保存到本地视频：\(destination.lastPathComponent)"
+                if showingLocalVideos { loadLocalVideos() }
+            } catch {
+                if case BrowserError.downloadHTTP(401) = error { reject(candidate) }
+                downloadMessage = BrowserDiagnostics.failureMessage(error)
+            }
+        }
+    }
+
+    func deleteLocal(_ entry: DirectoryEntry) {
+        guard showingLocalVideos else { return }
+        if selectedFile == entry.name { closePlayer() }
+        do {
+            try LocalVideoStore.remove(named: entry.name)
+            loadLocalVideos()
+        } catch {
+            errorMessage = BrowserDiagnostics.failureMessage(error)
+        }
+    }
+
+    func stopPlaybackForBackground() {
+        closePlayer()
+    }
+}
+
+private extension BrowserModel {
+    func openVLCPlayer() {
+        guard let candidate = payload, let file = selectedFile,
+              let url = candidate.url(pathComponents: breadcrumbs + [file]) else {
+            errorMessage = BrowserError.invalidPath.localizedDescription
+            status = "播放失败"
+            return
+        }
+        openVLCPlayer(url, candidate: candidate)
+    }
+
+    func openVLCPlayer(_ url: URL, candidate: PairingPayload?) {
+        playerStatus = nil
+        pinnedPlayer?.stop()
+        pinnedPlayer = nil
+        vlcPlayback?.stop()
+        vlcPlayback = nil
+        player = nil
+        let id = UUID()
+        playbackID = id
+        transferRate = 0
+        let onError: @Sendable (Error) -> Void = { [weak self] error in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackID == id else { return }
+                if let candidate, PinnedVLCPlayback.requiresReauthorization(error) {
+                    self.reject(candidate)
+                    return
+                }
+                self.logFailure(error, operation: candidate == nil ? "local MKV playback" : "MKV playback")
+                self.errorMessage = BrowserDiagnostics.failureMessage(error)
+                self.status = "播放失败"
+                self.vlcPlayback?.stop()
+            }
+        }
+        let onTransferRate: @Sendable (Double) -> Void = { [weak self] rate in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackID == id else { return }
+                self.transferRate = rate
+            }
+        }
+        do {
+            let playback: PinnedVLCPlayback
+            if let candidate {
+                playback = try PinnedVLCPlayback(originURL: url, payload: candidate,
+                                                 onError: onError, onTransferRate: onTransferRate)
+            } else {
+                playback = PinnedVLCPlayback(localURL: url, onError: onError, onTransferRate: onTransferRate)
+            }
+            vlcPlayback = playback
+            status = "正在加载视频…"
+            Task {
+                do {
+                    try await playback.start()
+                    guard playbackID == id else { playback.stop(); return }
+                    status = playback.status
+                } catch {
+                    guard playbackID == id else { playback.stop(); return }
+                    logFailure(error, operation: candidate == nil ? "start local MKV playback" : "start MKV playback")
+                    errorMessage = BrowserDiagnostics.failureMessage(error)
+                    status = "播放失败"
+                    playback.stop()
+                }
+            }
+        } catch {
+            logFailure(error, operation: candidate == nil ? "create local MKV player" : "create MKV player")
+            errorMessage = BrowserDiagnostics.failureMessage(error)
+            status = "播放失败"
+        }
+    }
+
+    func loadLocalVideos() {
+        do {
+            entries = try LocalVideoStore.entries().sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            status = "本地视频"
+            errorMessage = nil
+        } catch {
+            entries = []
+            status = "读取本地目录失败"
+            errorMessage = BrowserDiagnostics.failureMessage(error)
+        }
+        isLoading = false
+    }
+
+    func openLocal(_ entry: DirectoryEntry) {
+        guard !entry.isDirectory else { return }
+        let url: URL
+        do { url = try LocalVideoStore.fileURL(named: entry.name) }
+        catch { errorMessage = BrowserDiagnostics.failureMessage(error); return }
+        closePlayer()
+        errorMessage = nil
+        downloadMessage = nil
+        selectedFile = entry.name
+        if (entry.name as NSString).pathExtension.lowercased() == "mkv" {
+            openVLCPlayer(url, candidate: nil)
+        } else {
+            openLocalPlayer(url)
+        }
+    }
+
+    func openLocalPlayer(_ url: URL) {
+        player = AVPlayer(url: url)
+        status = "正在加载视频…"
+        guard let item = player?.currentItem else {
+            status = "播放失败"
+            errorMessage = "无法打开本地视频。"
+            return
+        }
+        observePlayer(item)
+    }
+
+    func observePlayer(_ item: AVPlayerItem) {
+        playerStatus = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] value in
+                guard let self else { return }
+                switch value {
+                case .readyToPlay:
+                    self.status = "播放就绪"
+                    if let item, self.diagnosedPlayerItem != ObjectIdentifier(item) {
+                        self.diagnosedPlayerItem = ObjectIdentifier(item)
+                        Task { @MainActor [weak item] in
+                            guard let item else { return }
+                            await PlaybackDiagnostics.inspectVideoTracks(item)
+                        }
+                    }
+                case .failed:
+                    self.status = "播放失败"
+                    if let error = item?.error {
+                        self.errorMessage = BrowserDiagnostics.failureMessage(error)
+                        self.logFailure(error, operation: "playback")
+                    } else {
+                        self.errorMessage = "播放器报告失败，但没有提供系统错误详情。请检查视频文件并重试。"
+                    }
+                    self.pinnedPlayer?.stop()
+                default:
+                    self.status = "正在加载视频…"
+                }
+            }
+    }
+
+    func download(_ candidate: PairingPayload, from url: URL, named name: String) async throws -> URL {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 0
+        config.urlCache = nil
+        config.connectionProxyDictionary = [:]
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let delegate = PinnedSessionDelegate(pin: candidate.certificateSHA256, origin: url,
+                                             pinsPublicKey: candidate.version == 2)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.setValue("Basic \(Data("\(candidate.username):\(candidate.credential)".utf8).base64EncodedString())",
+                         forHTTPHeaderField: "Authorization")
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        let (temporaryURL, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        guard let http = response as? HTTPURLResponse, http.url == url else { throw BrowserError.invalidResponse }
+        guard http.statusCode == 200 else { throw BrowserError.downloadHTTP(http.statusCode) }
+        try Task.checkCancellation()
+        let attributes = try FileManager.default.attributesOfItem(atPath: temporaryURL.path)
+        guard let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0 else {
+            throw LocalVideoError.unavailable
+        }
+        let destination = try LocalVideoStore.destination(for: name)
+        try FileManager.default.moveItem(at: temporaryURL, to: destination)
+        return destination
+    }
+}
+
+extension BrowserModel {
     func retry() {
         errorMessage = nil
+        if showingLocalVideos {
+            guard let file = selectedFile else { loadLocalVideos(); return }
+            do {
+                let url = try LocalVideoStore.fileURL(named: file)
+                closePlayer()
+                selectedFile = file
+                if (file as NSString).pathExtension.lowercased() == "mkv" {
+                    openVLCPlayer(url, candidate: nil)
+                } else {
+                    openLocalPlayer(url)
+                }
+            } catch { errorMessage = BrowserDiagnostics.failureMessage(error) }
+            return
+        }
         guard let file = selectedFile, let candidate = payload else { loadDirectory(); return }
         let id = connectionID
         Task {
@@ -498,6 +736,7 @@ struct BrowserApp: App {
 }
 
 private struct BrowserView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = BrowserModel()
     @State private var showPairing = false
     @State private var showScanner = false
@@ -515,6 +754,13 @@ private struct BrowserView: View {
                     Button("配对", systemImage: "qrcode") { showPairing = true }
                 }
                 .padding(.horizontal)
+                Picker("视频目录", selection: Binding(get: { model.showingLocalVideos },
+                                                       set: { model.showVideos(local: $0) })) {
+                    Text("共享").tag(false)
+                    Text("本地").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
                 if let error = model.errorMessage {
                     Text(error).font(.footnote).foregroundStyle(.red).padding(.horizontal)
                 }
@@ -526,8 +772,16 @@ private struct BrowserView: View {
                             showFullscreen = true
                         }
                         .disabled(model.player == nil && model.vlcPlayback == nil)
+                        if !model.showingLocalVideos {
+                            Button("下载到本地", systemImage: "arrow.down.to.line") { model.downloadSelected() }
+                                .disabled(model.isDownloading)
+                        }
                     }
                     .padding(.horizontal)
+                    if let message = model.downloadMessage {
+                        Text(message).font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+                    }
+                    if model.isDownloading { ProgressView("正在下载到本地…").padding(.horizontal) }
                     if let playback = model.vlcPlayback {
                         VLCVideoSurface(playback: playback).frame(height: 240)
                     } else {
@@ -543,36 +797,46 @@ private struct BrowserView: View {
                 }
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
-                        Button("根目录") { model.go(to: 0) }
-                        ForEach(Array(model.breadcrumbs.enumerated()), id: \.offset) { index, crumb in
-                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
-                            Button(crumb) { model.go(to: index + 1) }
+                        Button(model.showingLocalVideos ? "本地视频" : "根目录") { model.go(to: 0) }
+                        if !model.showingLocalVideos {
+                            ForEach(Array(model.breadcrumbs.enumerated()), id: \.offset) { index, crumb in
+                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                                Button(crumb) { model.go(to: index + 1) }
+                            }
                         }
                     }
                     .font(.subheadline)
                     .padding(.horizontal)
                 }
-                List(model.entries) { entry in
-                    Button { model.open(entry) } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: entry.isDirectory ? "folder.fill" : "play.rectangle")
-                                .foregroundStyle(.tint)
-                            Text(entry.name).foregroundStyle(.primary).lineLimit(2)
-                            Spacer()
-                            if !entry.isDirectory, let size = entry.size {
-                                Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file))
-                                    .font(.caption).foregroundStyle(.secondary)
+                List {
+                    ForEach(model.entries) { entry in
+                        Button { model.open(entry) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: entry.isDirectory ? "folder.fill" : "play.rectangle")
+                                    .foregroundStyle(.tint)
+                                Text(entry.name).foregroundStyle(.primary).lineLimit(2)
+                                Spacer()
+                                if !entry.isDirectory, let size = entry.size {
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                             }
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .disabled(model.isLoading)
+                        .swipeActions(edge: .trailing) {
+                            if model.showingLocalVideos {
+                                Button("删除", systemImage: "trash", role: .destructive) { model.deleteLocal(entry) }
+                            }
                         }
                     }
-                    .disabled(model.isLoading)
                 }
                 .listStyle(.plain)
                 .overlay {
                     if model.isLoading { ProgressView() }
                     else if model.entries.isEmpty && model.errorMessage == nil {
-                        ContentUnavailableView("暂无视频", systemImage: "play.rectangle")
+                        ContentUnavailableView(model.showingLocalVideos ? "暂无本地视频" : "暂无视频",
+                                               systemImage: "play.rectangle")
                     }
                 }
             }
@@ -587,7 +851,7 @@ private struct BrowserView: View {
                     .accessibilityLabel("返回上一级目录")
                 }
             }
-            .navigationTitle(model.rootName)
+            .navigationTitle(model.showingLocalVideos ? "本地视频" : model.rootName)
             .sheet(isPresented: $showPairing) { pairingForm }
             .fullScreenCover(isPresented: $showFullscreen) {
                 if let playback = model.vlcPlayback {
@@ -605,6 +869,9 @@ private struct BrowserView: View {
         .task { model.restore(); showPairing = !model.hasPairing }
         .onChange(of: model.hasPairing) { _, paired in if !paired { showPairing = true } }
         .onChange(of: model.selectedFile) { _, file in if file == nil { showFullscreen = false } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.stopPlaybackForBackground() }
+        }
     }
 
     private var fullscreenCloseButton: some View {
