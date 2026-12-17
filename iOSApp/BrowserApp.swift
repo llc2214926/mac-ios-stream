@@ -71,10 +71,6 @@ private enum BrowserDiagnostics {
         } ?? ""
         return "\(value.localizedDescription)\(reason)\(underlying)\n诊断码：\(value.domain) (\(value.code))"
     }
-
-    static func playbackFailure(_ error: Error) -> String {
-        failureMessage(error)
-    }
 }
 
 private enum LocalVideoError: LocalizedError {
@@ -223,6 +219,7 @@ private final class BrowserModel: ObservableObject {
         closePlayer()
         payload = connected
         payloadText = connected.pairingCode ?? ""
+        rootName = connected.rootName
         hasPairing = true
         breadcrumbs = []
         showingLocalVideos = false
@@ -311,6 +308,7 @@ private final class BrowserModel: ObservableObject {
     }
 
     private func closePlayer() {
+        if selectedFile != nil { logger.notice("Closing selected player") }
         playbackID = UUID()
         playerStatus = nil
         pinnedPlayer?.stop()
@@ -333,6 +331,7 @@ private final class BrowserModel: ObservableObject {
         let id = UUID()
         playbackID = id
         transferRate = 0
+        logger.info("Preparing AVPlayer item")
         let pinned = PinnedAssetPlayer(payload, pathSegments: breadcrumbs + [file]) { [weak self] rate in
             Task { @MainActor [weak self] in
                 guard let self, self.playbackID == id else { return }
@@ -343,6 +342,7 @@ private final class BrowserModel: ObservableObject {
         player = pinned.player
         status = "正在加载视频…"
         guard let item = player?.currentItem else {
+            logger.error("AVPlayer setup failed: no current item")
             status = "播放失败"
             errorMessage = "无法建立安全的播放连接。"
             return
@@ -607,6 +607,7 @@ private extension BrowserModel {
                 guard let self else { return }
                 switch value {
                 case .readyToPlay:
+                    self.logger.info("AVPlayer is ready to play")
                     self.status = "播放就绪"
                     if let item, self.diagnosedPlayerItem != ObjectIdentifier(item) {
                         self.diagnosedPlayerItem = ObjectIdentifier(item)
@@ -621,6 +622,7 @@ private extension BrowserModel {
                         self.errorMessage = BrowserDiagnostics.failureMessage(error)
                         self.logFailure(error, operation: "playback")
                     } else {
+                        self.logger.error("AVPlayer item failed without an NSError")
                         self.errorMessage = "播放器报告失败，但没有提供系统错误详情。请检查视频文件并重试。"
                     }
                     self.pinnedPlayer?.stop()

@@ -1,7 +1,74 @@
 import Foundation
 import Combine
 import Darwin
-import OSLog
+
+private struct NearviewLogger: Sendable {
+    private static let fileQueue = DispatchQueue(label: "app.nearview.mac.file-logger")
+
+    let category: String
+
+    static var logDirectoryURL: URL {
+        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs", isDirectory: true)
+            .appendingPathComponent("Nearview", isDirectory: true)
+    }
+
+    static var currentLogFileURL: URL {
+        logFileURL(for: Date())
+    }
+
+    func info(_ message: String) {
+        Self.append(level: "INFO", category: category, message: message)
+    }
+
+    func error(_ message: String) {
+        Self.append(level: "ERROR", category: category, message: message)
+    }
+
+    private static func append(level: String, category: String, message: String) {
+        fileQueue.sync {
+            do {
+                let manager = FileManager.default
+                let now = Date()
+                let timestamp = formattedTimestamp(now)
+                let directory = logDirectoryURL
+                let file = directory.appendingPathComponent("\(timestamp.prefix(10)).txt")
+                try manager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+                try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                if !manager.fileExists(atPath: file.path) {
+                    guard manager.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                        throw CocoaError(.fileWriteUnknown)
+                    }
+                }
+                try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                let handle = try FileHandle(forWritingTo: file)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                let oneLine = message.replacingOccurrences(of: "\r", with: "\\r")
+                    .replacingOccurrences(of: "\n", with: "\\n")
+                try handle.write(contentsOf: Data("\(timestamp) [\(level)] [\(category)] \(oneLine)\n".utf8))
+            } catch {
+                let failure = "Nearview could not write its text log: \(error.localizedDescription)\n"
+                try? FileHandle.standardError.write(contentsOf: Data(failure.utf8))
+            }
+        }
+    }
+
+    private static func logFileURL(for date: Date) -> URL {
+        let timestamp = formattedTimestamp(date)
+        return logDirectoryURL.appendingPathComponent("\(timestamp.prefix(10)).txt")
+    }
+
+    private static func formattedTimestamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS Z"
+        return formatter.string(from: date)
+    }
+}
 
 @MainActor
 final class DufsService: ObservableObject {
@@ -14,7 +81,7 @@ final class DufsService: ObservableObject {
     @Published private(set) var keychainRecoveryNeeded = false
 
     private var registry: DeviceRegistry?
-    private let logger = Logger(subsystem: "app.nearview.mac", category: "sharing")
+    private let logger = NearviewLogger(category: "sharing")
     private var registryError: Error?
     private var process: Process?
     private var sessionDirectory: URL?
@@ -39,7 +106,7 @@ final class DufsService: ObservableObject {
 
     private func logFailure(_ error: Error, operation: String) {
         let value = error as NSError
-        logger.error("\(operation, privacy: .public) failed [\(value.domain, privacy: .public) \(value.code)]: \(value.localizedDescription, privacy: .private)")
+        logger.error("\(operation) failed [\(value.domain) \(value.code)]: \(value.localizedDescription)")
     }
 
     private func requireRegistry() throws -> DeviceRegistry {
@@ -89,14 +156,21 @@ final class DufsService: ObservableObject {
         launchTask = task
         do {
             try await task.value
-            if generation == launchID {
-                launchTask = nil
-                keychainRecoveryNeeded = false
+            guard generation == launchID else { return }
+            if let process {
+                guard process.isRunning else {
+                    throw DufsError.helperExited(processExitDescription(process.terminationReason, process.terminationStatus))
+                }
+            } else {
+                throw DufsError.serverDidNotStart
             }
+            launchTask = nil
+            keychainRecoveryNeeded = false
         } catch {
+            guard generation == launchID else { return }
             logFailure(error, operation: "start sharing")
             keychainRecoveryNeeded = keychainRecoveryNeeded || PairingKeychain.isAuthorizationError(error)
-            if generation == launchID { stop() }
+            stop()
             throw error
         }
     }
@@ -151,7 +225,7 @@ final class DufsService: ObservableObject {
                 guard let self, self.generation == launchID else { return }
                 self.stop()
                 self.status = message + "；请重新开启共享。"
-                self.logger.error("Video index update failed: \(message, privacy: .private)")
+                self.logger.error("Video index update failed: \(message)")
             }
         }
         createdIndex = index
@@ -171,16 +245,18 @@ final class DufsService: ObservableObject {
             let data = handle.availableData
             if data.isEmpty { handle.readabilityHandler = nil; return }
             let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { childLogger.info("dufs: \(text, privacy: .private)") }
+            if !text.isEmpty { childLogger.info("dufs: \(text)") }
         }
         child.standardOutput = outputPipe
         child.standardError = outputPipe
         child.standardInput = FileHandle(forReadingAtPath: "/dev/null")
-        child.terminationHandler = { [weak self] _ in
+        child.terminationHandler = { [weak self] terminatedProcess in
+            let exitDetails = processExitDescription(terminatedProcess.terminationReason, terminatedProcess.terminationStatus)
             Task { @MainActor [weak self] in
-                guard let self, self.generation == launchID else { return }
+                guard let self, self.generation == launchID, self.pairingPayload != nil else { return }
+                self.logger.error("dufs-helper exited after sharing started (\(exitDetails))")
                 self.stop()
-                self.status = "文件服务已停止"
+                self.status = "文件服务意外退出（\(exitDetails)）。"
             }
         }
         try child.run()
@@ -189,7 +265,7 @@ final class DufsService: ObservableObject {
         status = "正在启动文件服务…"
         try await Self.waitUntilReachable(port: backendPort, prefix: registry.pathPrefix, credential: backendCredential, process: child)
         try Task.checkCancellation()
-        guard generation == launchID, child.isRunning else { throw DufsError.stoppedDuringStart }
+        try verifyLaunchProcess(child, launchID: launchID)
         let port = try Self.availablePort(address: address, preferred: registry.port)
         try registry.setPort(port)
         let gateway = PairingGateway(registry: registry, identity: identity, address: address, rootName: rootURL.lastPathComponent,
@@ -202,13 +278,13 @@ final class DufsService: ObservableObject {
                 guard let self, self.generation == launchID else { return }
                 self.stop()
                 self.status = message
-                self.logger.error("Pairing gateway failed: \(message, privacy: .private)")
+                self.logger.error("Pairing gateway failed: \(message)")
             }
         })
         self.gateway = gateway
         try await gateway.start()
         try Task.checkCancellation()
-        guard generation == launchID, child.isRunning else { throw DufsError.stoppedDuringStart }
+        try verifyLaunchProcess(child, launchID: launchID)
         endpoint = (address, identity.publicKeySHA256)
         self.rootURL = rootURL
         refreshDevices()
@@ -254,21 +330,6 @@ final class DufsService: ObservableObject {
         if let stoppedGateway { stoppedGateway.stop(completion: finish) } else { finish() }
         status = "已停止"
         if wasActive { logger.info("Sharing stopped") }
-    }
-
-    private enum DufsError: LocalizedError {
-        case invalidRoot, missingDufs, noNetworkAddress, configFailed, noPort, serverDidNotStart, stoppedDuringStart
-        var errorDescription: String? {
-            switch self {
-            case .invalidRoot: "请选择一个存在的文件夹。"
-            case .missingDufs: "应用内的 dufs 文件服务缺失或不可执行。"
-            case .noNetworkAddress: "当前没有可用的私有局域网 Wi-Fi 或以太网 IPv4 地址。"
-            case .configFailed: "无法安全写入 dufs 配置。"
-            case .noPort: "无法分配可用的本地端口。"
-            case .serverDidNotStart: "dufs 文件服务未能启动。"
-            case .stoppedDuringStart: "共享服务启动期间已停止。"
-            }
-        }
     }
 
     private static func privateDirectory() throws -> URL {
@@ -360,7 +421,7 @@ final class DufsService: ObservableObject {
         defer { session.invalidateAndCancel() }
         for _ in 0..<40 {
             try Task.checkCancellation()
-            guard process.isRunning else { throw DufsError.serverDidNotStart }
+            guard process.isRunning else { throw DufsError.helperExited(processExitDescription(process.terminationReason, process.terminationStatus)) }
             var request = URLRequest(url: url)
             request.httpMethod = "HEAD"
             request.timeoutInterval = 1
@@ -369,5 +430,45 @@ final class DufsService: ObservableObject {
             try await Task.sleep(for: .milliseconds(250))
         }
         throw DufsError.serverDidNotStart
+    }
+}
+
+private enum DufsError: LocalizedError {
+    case invalidRoot, missingDufs, noNetworkAddress, configFailed, noPort, serverDidNotStart, helperExited(String), stoppedDuringStart
+    var errorDescription: String? {
+        switch self {
+        case .invalidRoot: "请选择一个存在的文件夹。"
+        case .missingDufs: "应用内的 dufs 文件服务缺失或不可执行。"
+        case .noNetworkAddress: "当前没有可用的私有局域网 Wi-Fi 或以太网 IPv4 地址。"
+        case .configFailed: "无法安全写入 dufs 配置。"
+        case .noPort: "无法分配可用的本地端口。"
+        case .serverDidNotStart: "dufs 文件服务未能启动。"
+        case .helperExited(let details): "dufs 文件服务在启动时退出（\(details)）。"
+        case .stoppedDuringStart: "共享服务启动期间已停止。"
+        }
+    }
+}
+
+private func processExitDescription(_ reason: Process.TerminationReason, _ status: Int32) -> String {
+    reason == .exit ? "退出码 \(status)" : "信号 \(status)"
+}
+
+private extension DufsService {
+    func verifyLaunchProcess(_ process: Process, launchID: UUID) throws {
+        guard generation == launchID else { throw DufsError.stoppedDuringStart }
+        guard process.isRunning else { throw DufsError.helperExited(processExitDescription(process.terminationReason, process.terminationStatus)) }
+    }
+}
+
+extension DufsService {
+    static var logDirectoryURL: URL { NearviewLogger.logDirectoryURL }
+    static var currentLogFileURL: URL { NearviewLogger.currentLogFileURL }
+
+    static func logInfo(_ message: String, category: String) {
+        NearviewLogger(category: category).info(message)
+    }
+
+    static func logError(_ message: String, category: String) {
+        NearviewLogger(category: category).error(message)
     }
 }

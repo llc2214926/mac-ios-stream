@@ -1,11 +1,14 @@
 import AppKit
 import CoreImage.CIFilterBuiltins
-import OSLog
 import SwiftUI
 
 @MainActor
 private final class NearviewAppDelegate: NSObject, NSApplicationDelegate {
     let service = DufsService()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        DufsService.logInfo("Application started", category: "app")
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
@@ -45,11 +48,11 @@ private struct MenuBarView: View {
                 Button("停止共享", role: .destructive) { service.stop() }
             }
             Divider()
-            Button("在控制台查看日志") {
-                NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Console.app"))
+            Button("打开日志文件夹") {
+                NSWorkspace.shared.open(DufsService.logDirectoryURL)
             }
-            Text("在 Console 中筛选 app.nearview.mac")
-                .font(.caption).foregroundStyle(.secondary)
+            Text(DufsService.currentLogFileURL.path)
+                .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
             Button("退出近映", role: .destructive) { NSApp.terminate(nil) }
         }
         .padding()
@@ -66,7 +69,6 @@ private struct ShareWindow: View {
     @State private var isStarting = false
     @State private var isRecoveringKeychain = false
     @State private var restoredFolder = false
-    private let logger = Logger(subsystem: "app.nearview.mac", category: "window")
 
     var body: some View {
         ScrollView {
@@ -312,7 +314,7 @@ private struct ShareWindow: View {
 
     private func record(_ error: Error, operation: String) -> String {
         let value = error as NSError
-        logger.error("\(operation, privacy: .public) failed [\(value.domain, privacy: .public) \(value.code)]: \(value.localizedDescription, privacy: .private)")
+        DufsService.logError("\(operation) failed [\(value.domain) \(value.code)]: \(value.localizedDescription)", category: "window")
         return error.localizedDescription
     }
 

@@ -88,6 +88,10 @@ MAC_APP="$STAGE/mac.xcarchive/Products/Applications/Nearview Mac.app"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$MAC_APP/Contents/Info.plist")" == "$BUILD_NUMBER" ]] || fail 'Mac App build number 不匹配'
 lipo -verify_arch arm64 "$IOS_APP/Nearview iOS" >/dev/null || fail 'iOS App 缺少 arm64 可执行文件'
 lipo -verify_arch arm64 "$MAC_APP/Contents/MacOS/Nearview Mac" >/dev/null || fail 'Mac App 缺少 arm64 可执行文件'
+codesign --force --sign - --timestamp=none --entitlements "$ROOT/BuildSupport/Mac.entitlements" "$MAC_APP" || fail 'Mac App 本地沙盒签名失败'
+codesign --verify --deep --strict "$MAC_APP" || fail 'Mac App 代码签名校验失败'
+MAC_ENTITLEMENTS="$(codesign -d --entitlements :- "$MAC_APP" 2>/dev/null || true)"
+[[ "$MAC_ENTITLEMENTS" == *'com.apple.security.app-sandbox'* ]] || fail 'Mac App 缺少 App Sandbox entitlement'
 IOS_SIGNATURE="$(codesign -dv --verbose=2 "$IOS_APP" 2>&1 || true)"
 [[ "$IOS_SIGNATURE" == *'code object is not signed at all'* ]] || fail 'iOS App 并非无签名构建'
 MAC_SIGNATURE="$(codesign -dv --verbose=2 "$MAC_APP" 2>&1 || true)"
