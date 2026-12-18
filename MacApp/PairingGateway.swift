@@ -84,6 +84,7 @@ final class PairingGateway: @unchecked Sendable {
     private let indexDirectory: URL
     private let indexKey: SymmetricKey
     private let onChange: @Sendable () -> Void
+    private let onDiagnostic: @Sendable (String) -> Void
     private let onFailure: @Sendable (String) -> Void
     private var listener: NWListener?
     private var clients: [UUID: Client] = [:]
@@ -95,6 +96,7 @@ final class PairingGateway: @unchecked Sendable {
     init(registry: DeviceRegistry, identity: ServerIdentity, address: String, rootName: String,
          backendPort: UInt16, backendCredential: DeviceRegistry.Credential, indexDirectory: URL,
          indexPayload: PairingPayload, onChange: @escaping @Sendable () -> Void,
+         onDiagnostic: @escaping @Sendable (String) -> Void,
          onFailure: @escaping @Sendable (String) -> Void) {
         self.registry = registry
         self.identity = identity
@@ -105,6 +107,7 @@ final class PairingGateway: @unchecked Sendable {
         self.indexDirectory = indexDirectory
         indexKey = VideoCatalog.key(for: indexPayload)
         self.onChange = onChange
+        self.onDiagnostic = onDiagnostic
         self.onFailure = onFailure
     }
 
@@ -129,11 +132,14 @@ final class PairingGateway: @unchecked Sendable {
                         guard let self else { return }
                         switch state {
                         case .ready:
+                            self.onDiagnostic("TLS listener ready address=\(self.address) port=\(self.registry.port)")
                             self.finishStarting()
                         case .failed(let error):
+                            self.onDiagnostic("TLS listener failed [\(error.localizedDescription)]")
                             if self.startContinuation != nil { self.finishStarting(error) }
                             else if !self.stopped { self.onFailure(error.localizedDescription) }
                         case .cancelled:
+                            if !self.stopped { self.onDiagnostic("TLS listener cancelled unexpectedly") }
                             self.finishStarting(CancellationError())
                         default: break
                         }
@@ -142,6 +148,7 @@ final class PairingGateway: @unchecked Sendable {
                     listener.start(queue: self.queue)
                     self.queue.asyncAfter(deadline: .now() + 10) { [weak self] in
                         guard let self, self.startContinuation != nil else { return }
+                        self.onDiagnostic("TLS listener startup timed out")
                         self.finishStarting(GatewayError.unavailable)
                         self.stop()
                     }
@@ -154,7 +161,10 @@ final class PairingGateway: @unchecked Sendable {
                     }
                     self.timer = timer
                     timer.resume()
-                } catch { continuation.resume(throwing: error) }
+                    } catch {
+                        self.onDiagnostic("TLS listener setup failed [\(error.localizedDescription)]")
+                        continuation.resume(throwing: error)
+                    }
             }
         }
         } onCancel: { self.stop() }
@@ -188,14 +198,22 @@ final class PairingGateway: @unchecked Sendable {
     }
 
     private func accept(_ connection: NWConnection) {
-        guard !stopped, clients.count < 128 else { connection.cancel(); return }
+        guard !stopped else { connection.cancel(); return }
+        guard clients.count < 128 else {
+            onDiagnostic("connection rejected: client limit reached")
+            connection.cancel()
+            return
+        }
         let client = Client(connection)
         clients[client.id] = client
         connection.stateUpdateHandler = { [weak self, weak client] state in
             guard let self, let client else { return }
             switch state {
             case .ready: self.readRequest(client)
-            case .failed, .cancelled: self.close(client)
+            case .failed(let error):
+                self.onDiagnostic("device connection failed [\(error.localizedDescription)]")
+                self.close(client)
+            case .cancelled: self.close(client)
             default: break
             }
         }
@@ -221,9 +239,14 @@ final class PairingGateway: @unchecked Sendable {
                     client.parsed = true
                     client.header.removeAll()
                     self.route(request, client: client)
-                } else if complete || error != nil { self.close(client) }
-                else { self.readRequest(client) }
-            } catch { self.reply(client, status: 400, body: Data("请求格式无效。".utf8)) }
+                } else if complete || error != nil {
+                    if let error { self.onDiagnostic("device request receive failed [\(error.localizedDescription)]") }
+                    self.close(client)
+                } else { self.readRequest(client) }
+            } catch {
+                self.onDiagnostic("request parse failed [\(error.localizedDescription)]")
+                self.reply(client, status: 400, body: Data("请求格式无效。".utf8))
+            }
         }
     }
 
@@ -232,8 +255,9 @@ final class PairingGateway: @unchecked Sendable {
         let reason = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict", 503: "Service Unavailable"][status] ?? "Error"
         var data = Data("HTTP/1.1 \(status) \(reason)\r\nContent-Length: \(body.count)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
         if !head { data.append(body) }
-        client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] _ in
+        client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] error in
             guard let self, let client else { return }
+            if let error { self.onDiagnostic("HTTP reply send failed [\(error.localizedDescription)]") }
             self.close(client)
         })
     }
@@ -242,7 +266,11 @@ final class PairingGateway: @unchecked Sendable {
         guard let components = URLComponents(string: "http://localhost" + request.target),
               components.path.hasPrefix(registry.pathPrefix + "/"),
               !components.path.contains("\\"), !components.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
-              let (username, secret) = request.basic else { reply(client, status: 401, body: Data("授权已失效，请重新配对。".utf8)); return }
+              let (username, secret) = request.basic else {
+            onDiagnostic("request rejected: invalid path or missing authorization")
+            reply(client, status: 401, body: Data("授权已失效，请重新配对。".utf8))
+            return
+        }
         let suffix = String(components.path.dropFirst(registry.pathPrefix.count + 1))
         do {
             if suffix == "__nearview_pair", request.method == "POST" {
@@ -255,7 +283,11 @@ final class PairingGateway: @unchecked Sendable {
                 return
             }
             guard request.method == "GET" || request.method == "HEAD" else { throw GatewayError.badRequest }
-            guard let id = registry.authorize(username: username, password: secret) else { reply(client, status: 401, body: Data("授权已失效，请重新配对。".utf8)); return }
+            guard let id = registry.authorize(username: username, password: secret) else {
+                onDiagnostic("request rejected: authorization failed")
+                reply(client, status: 401, body: Data("授权已失效，请重新配对。".utf8))
+                return
+            }
             client.deviceID = id
             if Date().timeIntervalSince(lastNotification) >= 5 { lastNotification = Date(); onChange() }
             if suffix == "__nearview_status" {
@@ -274,12 +306,18 @@ final class PairingGateway: @unchecked Sendable {
                 proxy(request, client: client)
             }
         } catch DeviceRegistry.Failure.limitReached {
+            onDiagnostic("request rejected: device limit reached")
             reply(client, status: 409, body: Data(DeviceRegistry.Failure.limitReached.localizedDescription.utf8))
         } catch DeviceRegistry.Failure.unauthorized {
+            onDiagnostic("request rejected: registry authorization failed")
             reply(client, status: 401, body: Data(DeviceRegistry.Failure.unauthorized.localizedDescription.utf8))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            onDiagnostic("request failed: catalog file not found")
             reply(client, status: 404, body: Data("视频目录已移除或暂时不可用。".utf8))
-        } catch { reply(client, status: 400, body: Data(error.localizedDescription.utf8)) }
+        } catch {
+            onDiagnostic("request failed [\(error.localizedDescription)]")
+            reply(client, status: 400, body: Data(error.localizedDescription.utf8))
+        }
     }
 
     private func proxy(_ request: GatewayRequest, client: Client) {
@@ -297,9 +335,17 @@ final class PairingGateway: @unchecked Sendable {
             case .ready:
                 backend.send(content: bytes, completion: .contentProcessed { [weak self, weak client] error in
                     guard let self, let client, !client.closed else { return }
-                    if error != nil { self.close(client) } else { self.pipe(client) }
+                    if let error {
+                        self.onDiagnostic("dufs request send failed [\(error.localizedDescription)]")
+                        self.close(client)
+                    } else {
+                        self.pipe(client)
+                    }
                 })
-            case .failed, .cancelled: self.close(client)
+            case .failed(let error):
+                self.onDiagnostic("dufs backend connection failed [\(error.localizedDescription)]")
+                self.close(client)
+            case .cancelled: self.close(client)
             default: break
             }
         }
@@ -311,9 +357,15 @@ final class PairingGateway: @unchecked Sendable {
         client.backend?.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak client] data, _, complete, error in
             guard let self, let client, !client.closed else { return }
             client.lastActivity = Date()
-            guard let data, !data.isEmpty else { self.close(client); return }
+            guard let data, !data.isEmpty else {
+                if let error { self.onDiagnostic("dufs response read failed [\(error.localizedDescription)]") }
+                self.close(client)
+                return
+            }
             client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] sendError in
                 guard let self, let client, !client.closed else { return }
+                if let sendError { self.onDiagnostic("device response send failed [\(sendError.localizedDescription)]") }
+                if let error { self.onDiagnostic("dufs response stream failed [\(error.localizedDescription)]") }
                 if complete || error != nil || sendError != nil { self.close(client) }
                 else { self.pipe(client) }
             })

@@ -1,9 +1,11 @@
 import Foundation
 import Combine
 import Darwin
+import OSLog
 
 private struct NearviewLogger: Sendable {
     private static let fileQueue = DispatchQueue(label: "app.nearview.mac.file-logger")
+    private static let systemLogger = Logger(subsystem: "app.nearview.mac", category: "nearview")
 
     let category: String
 
@@ -27,6 +29,11 @@ private struct NearviewLogger: Sendable {
 
     private static func append(level: String, category: String, message: String) {
         fileQueue.sync {
+            if level == "ERROR" {
+                systemLogger.error("[\(category, privacy: .public)] \(message, privacy: .public)")
+            } else {
+                systemLogger.info("[\(category, privacy: .public)] \(message, privacy: .public)")
+            }
             do {
                 let manager = FileManager.default
                 let now = Date()
@@ -49,6 +56,7 @@ private struct NearviewLogger: Sendable {
                     .replacingOccurrences(of: "\n", with: "\\n")
                 try handle.write(contentsOf: Data("\(timestamp) [\(level)] [\(category)] \(oneLine)\n".utf8))
             } catch {
+                systemLogger.error("Text log write failed: \(error.localizedDescription, privacy: .public)")
                 let failure = "Nearview could not write its text log: \(error.localizedDescription)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(failure.utf8))
             }
@@ -95,6 +103,7 @@ final class DufsService: ObservableObject {
         do {
             registry = try DeviceRegistry()
             refreshDevices()
+            logger.info("Device registry initialized devices=\(devices.count) limit=\(maximumDevices) pending=\(invitationPending)")
         } catch {
             registry = nil
             registryError = error
@@ -106,7 +115,14 @@ final class DufsService: ObservableObject {
 
     private func logFailure(_ error: Error, operation: String) {
         let value = error as NSError
-        logger.error("\(operation) failed [\(value.domain) \(value.code)]: \(value.localizedDescription)")
+        var details = "\(value.domain) \(value.code): \(value.localizedDescription)"
+        if let reason = value.localizedFailureReason, !reason.isEmpty {
+            details += "; reason=\(reason)"
+        }
+        if let underlying = value.userInfo[NSUnderlyingErrorKey] as? NSError {
+            details += "; underlying=\(underlying.domain) \(underlying.code): \(underlying.localizedDescription)"
+        }
+        logger.error("\(operation) failed [\(details)]")
     }
 
     private func requireRegistry() throws -> DeviceRegistry {
@@ -150,7 +166,7 @@ final class DufsService: ObservableObject {
 
     func start(rootURL: URL) async throws {
         stop()
-        logger.info("Sharing startup requested")
+        logger.info("Sharing startup requested root=\(rootURL.lastPathComponent)")
         let launchID = generation
         let task = Task { @MainActor in try await launch(rootURL: rootURL, launchID: launchID) }
         launchTask = task
@@ -195,10 +211,12 @@ final class DufsService: ObservableObject {
         guard FileManager.default.fileExists(atPath: rootURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw DufsError.invalidRoot
         }
+        logger.info("Startup phase: root validated name=\(rootURL.lastPathComponent)")
         status = "正在准备安全共享…"
         let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/dufs-helper")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw DufsError.missingDufs }
         guard let address = Self.activeIPv4Address() else { throw DufsError.noNetworkAddress }
+        logger.info("Startup phase: local IPv4 selected address=\(address)")
         let directory = try Self.privateDirectory()
         sessionDirectory = directory
         var childStarted = false
@@ -231,48 +249,68 @@ final class DufsService: ObservableObject {
         createdIndex = index
         videoIndex = index
         status = "正在建立视频目录索引…"
+        logger.info("Startup phase: building video index")
         try await index.start()
+        logger.info("Startup phase: video index ready")
         try Task.checkCancellation()
         guard generation == launchID else { throw DufsError.stoppedDuringStart }
         let backendPort = try Self.availablePort(address: "127.0.0.1")
+        logger.info("Startup phase: launching dufs helper backendPort=\(backendPort)")
         let child = Process()
         child.executableURL = executable
         child.arguments = ["--config", config.path, "--bind", "127.0.0.1", "--port", String(backendPort),
                            "--path-prefix", registry.pathPrefix, rootURL.path]
-        let outputPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
         let childLogger = logger
-        outputPipe.fileHandleForReading.readabilityHandler = { handle in
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty { handle.readabilityHandler = nil; return }
             let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { childLogger.info("dufs: \(text)") }
+            if !text.isEmpty { childLogger.info("dufs stdout: \(text)") }
         }
-        child.standardOutput = outputPipe
-        child.standardError = outputPipe
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { childLogger.error("dufs stderr: \(text)") }
+        }
+        child.standardOutput = stdoutPipe
+        child.standardError = stderrPipe
         child.standardInput = FileHandle(forReadingAtPath: "/dev/null")
         child.terminationHandler = { [weak self] terminatedProcess in
             let exitDetails = processExitDescription(terminatedProcess.terminationReason, terminatedProcess.terminationStatus)
             Task { @MainActor [weak self] in
-                guard let self, self.generation == launchID, self.pairingPayload != nil else { return }
-                self.logger.error("dufs-helper exited after sharing started (\(exitDetails))")
-                self.stop()
-                self.status = "文件服务意外退出（\(exitDetails)）。"
+                guard let self else { return }
+                let unexpected = self.generation == launchID && self.pairingPayload != nil
+                if unexpected {
+                    self.logger.error("dufs-helper exited unexpectedly (\(exitDetails))")
+                    self.stop()
+                    self.status = "文件服务意外退出（\(exitDetails)）。"
+                } else {
+                    self.logger.info("dufs-helper exited during a non-active state (\(exitDetails))")
+                }
             }
         }
         try child.run()
         childStarted = true
         process = child
+        logger.info("dufs-helper started pid=\(child.processIdentifier) backendPort=\(backendPort)")
         status = "正在启动文件服务…"
-        try await Self.waitUntilReachable(port: backendPort, prefix: registry.pathPrefix, credential: backendCredential, process: child)
+        try await Self.waitUntilReachable(port: backendPort, prefix: registry.pathPrefix, credential: backendCredential,
+                                          process: child, logger: logger)
         try Task.checkCancellation()
         try verifyLaunchProcess(child, launchID: launchID)
         let port = try Self.availablePort(address: address, preferred: registry.port)
         try registry.setPort(port)
+        let gatewayLogger = logger
         let gateway = PairingGateway(registry: registry, identity: identity, address: address, rootName: rootURL.lastPathComponent,
                                     backendPort: UInt16(backendPort), backendCredential: backendCredential,
                                     indexDirectory: assets.appendingPathComponent(VideoCatalog.assetsPath.last!, isDirectory: true),
                                     indexPayload: indexPayload, onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.refreshDevices() }
+        }, onDiagnostic: { [gatewayLogger] message in
+            gatewayLogger.error("gateway: \(message)")
         }, onFailure: { [weak self] message in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == launchID else { return }
@@ -283,13 +321,14 @@ final class DufsService: ObservableObject {
         })
         self.gateway = gateway
         try await gateway.start()
+        logger.info("Startup phase: TLS gateway ready port=\(registry.port)")
         try Task.checkCancellation()
         try verifyLaunchProcess(child, launchID: launchID)
         endpoint = (address, identity.publicKeySHA256)
         self.rootURL = rootURL
         refreshDevices()
         status = "正在共享：\(rootURL.lastPathComponent)"
-        logger.info("Sharing started")
+        logger.info("Sharing started root=\(rootURL.lastPathComponent) address=\(address) port=\(registry.port)")
     }
 
     func stop(completion: @escaping @MainActor @Sendable () -> Void = {}) {
@@ -329,7 +368,7 @@ final class DufsService: ObservableObject {
         }
         if let stoppedGateway { stoppedGateway.stop(completion: finish) } else { finish() }
         status = "已停止"
-        if wasActive { logger.info("Sharing stopped") }
+        if wasActive { logger.info("Sharing stopped active=true") }
     }
 
     private static func privateDirectory() throws -> URL {
@@ -413,22 +452,44 @@ final class DufsService: ObservableObject {
         return Int(UInt16(bigEndian: actual.sin_port))
     }
 
-    private static func waitUntilReachable(port: Int, prefix: String, credential: DeviceRegistry.Credential, process: Process) async throws {
-        guard let url = URL(string: "http://127.0.0.1:\(port)\(prefix)/") else { throw DufsError.serverDidNotStart }
+    private static func waitUntilReachable(port: Int, prefix: String, credential: DeviceRegistry.Credential,
+                                           process: Process, logger: NearviewLogger) async throws {
+        guard let url = URL(string: "http://127.0.0.1:\(port)\(prefix)/") else {
+            logger.error("dufs health check could not create URL")
+            throw DufsError.serverDidNotStart
+        }
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
-        for _ in 0..<40 {
+        var lastFailure = "没有收到 HTTP 响应"
+        for attempt in 1...40 {
             try Task.checkCancellation()
-            guard process.isRunning else { throw DufsError.helperExited(processExitDescription(process.terminationReason, process.terminationStatus)) }
+            guard process.isRunning else {
+                let details = processExitDescription(process.terminationReason, process.terminationStatus)
+                logger.error("dufs health check aborted: helper exited (\(details))")
+                throw DufsError.helperExited(details)
+            }
             var request = URLRequest(url: url)
             request.httpMethod = "HEAD"
             request.timeoutInterval = 1
             request.setValue("Basic \(Data("\(credential.username):\(credential.password)".utf8).base64EncodedString())", forHTTPHeaderField: "Authorization")
-            if let (_, response) = try? await session.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200 { return }
-            try await Task.sleep(for: .milliseconds(250))
+            do {
+                let (_, response) = try await session.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                if status == 200 {
+                    logger.info("dufs health check passed attempt=\(attempt)")
+                    return
+                }
+                lastFailure = "HTTP \(status)"
+            } catch {
+                let value = error as NSError
+                lastFailure = "\(value.domain) \(value.code): \(value.localizedDescription)"
+                if attempt == 1 { logger.error("dufs health check first attempt failed [\(lastFailure)]") }
+            }
+            if attempt < 40 { try await Task.sleep(for: .milliseconds(250)) }
         }
+        logger.error("dufs health check timed out: \(lastFailure)")
         throw DufsError.serverDidNotStart
     }
 }

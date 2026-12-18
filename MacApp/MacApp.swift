@@ -48,19 +48,33 @@ private struct MenuBarView: View {
                 openWindow(id: "sharing")
                 DispatchQueue.main.async {
                     NSApp.activate(ignoringOtherApps: true)
-                    NSApp.windows.first(where: { $0.title == "近映" })?.makeKeyAndOrderFront(nil)
+                    let windows = NSApp.windows.filter { $0.title == "近映" }
+                    if let window = windows.first {
+                        window.makeKeyAndOrderFront(nil)
+                        DufsService.logInfo("Open sharing window completed found=true visible=\(window.isVisible) key=\(window.isKeyWindow) count=\(windows.count)", category: "ui")
+                    } else {
+                        let titles = NSApp.windows.map(\.title).filter { !$0.isEmpty }.joined(separator: "|")
+                        DufsService.logError("Open sharing window completed found=false windowTitles=\(titles)", category: "ui")
+                    }
                 }
             }
             if service.pairingPayload != nil {
-                Button("停止共享", role: .destructive) { service.stop() }
+                Button("停止共享", role: .destructive) {
+                    DufsService.logInfo("Stop sharing requested from menu", category: "ui")
+                    service.stop()
+                }
             }
             Divider()
             Button("打开日志文件夹") {
-                NSWorkspace.shared.open(DufsService.logDirectoryURL)
+                let opened = NSWorkspace.shared.open(DufsService.logDirectoryURL)
+                DufsService.logInfo("Open log folder requested result=\(opened)", category: "ui")
             }
             Text(DufsService.currentLogFileURL.path)
                 .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
-            Button("退出近映", role: .destructive) { NSApp.terminate(nil) }
+            Button("退出近映", role: .destructive) {
+                DufsService.logInfo("Application termination requested from menu", category: "ui")
+                NSApp.terminate(nil)
+            }
         }
         .padding()
         .frame(width: 260)
@@ -321,7 +335,9 @@ private struct ShareWindow: View {
 
     private func record(_ error: Error, operation: String) -> String {
         let value = error as NSError
-        DufsService.logError("\(operation) failed [\(value.domain) \(value.code)]: \(value.localizedDescription)", category: "window")
+        var details = "\(value.domain) \(value.code): \(value.localizedDescription)"
+        if let reason = value.localizedFailureReason, !reason.isEmpty { details += "; reason=\(reason)" }
+        DufsService.logError("\(operation) failed [\(details)]", category: "window")
         return error.localizedDescription
     }
 
@@ -347,6 +363,7 @@ private struct ShareWindow: View {
         }
         hasSecurityScope = true
         selectedRoot = selected
+        DufsService.logInfo("Folder selected name=\(selected.lastPathComponent)", category: "window")
         do {
             let bookmark = try selected.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
             UserDefaults.standard.set(bookmark, forKey: "shared-folder-bookmark")
@@ -384,6 +401,7 @@ private struct ShareWindow: View {
             defer { isStarting = false }
             do {
                 try await service.start(rootURL: selectedRoot)
+                DufsService.logInfo("Start sharing UI completed", category: "window")
             } catch {
                 errorMessage = record(error, operation: "start sharing")
             }
@@ -398,6 +416,7 @@ private struct ShareWindow: View {
     }
 
     private func stopSharing() {
+        DufsService.logInfo("Stop sharing requested from main window", category: "window")
         service.stop()
         releaseFolderScope()
     }
