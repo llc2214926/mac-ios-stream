@@ -43,7 +43,14 @@ private struct MenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(service.status).font(.headline).lineLimit(2)
-            Button("打开近映") { openWindow(id: "sharing") }
+            Button("打开近映") {
+                DufsService.logInfo("Open sharing window requested", category: "ui")
+                openWindow(id: "sharing")
+                DispatchQueue.main.async {
+                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.windows.first(where: { $0.title == "近映" })?.makeKeyAndOrderFront(nil)
+                }
+            }
             if service.pairingPayload != nil {
                 Button("停止共享", role: .destructive) { service.stop() }
             }
