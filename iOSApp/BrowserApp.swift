@@ -170,7 +170,7 @@ private final class BrowserModel: ObservableObject {
     private var directoryNeedsRetry = false
     private static let profileAccount = "ios-pairing-v2"
     private static func usesVLC(for filename: String) -> Bool {
-        !["mp4", "m4v", "mov"].contains((filename as NSString).pathExtension.lowercased())
+        !["m4v", "mov"].contains((filename as NSString).pathExtension.lowercased())
     }
     private let logger = Logger(subsystem: "app.nearview.ios", category: "browser")
 
