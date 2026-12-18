@@ -5,12 +5,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="llc2214926/mac-ios-stream"
 BRANCH="master"
 VERSION="0.3.1"
-BUILD_NUMBER="6"
-TAG="v${VERSION}-preview.3"
+BUILD_NUMBER="7"
+PREVIEW="preview.4"
+TAG="v${VERSION}-${PREVIEW}"
 OUTPUT="$ROOT/build/release/packages/$TAG"
 LOG_DIR="$ROOT/build/release/logs"
-MAC_ZIP="$OUTPUT/Nearview-${VERSION}-preview.3-macOS-arm64-unsigned.zip"
-IOS_IPA="$OUTPUT/Nearview-${VERSION}-preview.3-iOS-arm64-unsigned.ipa"
+MAC_ZIP="$OUTPUT/Nearview-${VERSION}-${PREVIEW}-macOS-arm64-unsigned.zip"
+IOS_IPA="$OUTPUT/Nearview-${VERSION}-${PREVIEW}-iOS-arm64-unsigned.ipa"
 LICENSES_ZIP="$OUTPUT/Nearview-${VERSION}-third-party-licenses.zip"
 SUMS="$OUTPUT/SHA256SUMS.txt"
 NOTES="$OUTPUT/RELEASE-NOTES.txt"
@@ -43,6 +44,16 @@ fi
 mkdir -p "$OUTPUT" "$LOG_DIR"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/nearview-unsigned-${TAG}.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
+
+keep_final_artifacts() {
+    local extracted="$STAGE/final-mac"
+    ditto -x -k "$MAC_ZIP" "$extracted"
+    [[ -d "$extracted/Nearview Mac.app" ]] || fail '无法从 Mac ZIP 提取最终 App'
+    rm -rf "$OUTPUT/Nearview Mac.app"
+    ditto "$extracted/Nearview Mac.app" "$OUTPUT/Nearview Mac.app"
+    rm -f "$MAC_ZIP" "$LICENSES_ZIP" "$SUMS" "$NOTES" "$OUTPUT/.DS_Store"
+    rm -rf "$LOG_DIR"
+}
 
 build_archive() {
     local platform="$1" scheme="$2" destination="$3"
@@ -132,6 +143,9 @@ printf 'IPA 内 provisioning profile：'
 if unzip -Z1 "$IOS_IPA" | grep -q 'embedded.mobileprovision'; then fail 'IPA 意外包含 provisioning profile'; else echo '无'; fi
 
 if [[ "$BUILD_ONLY" == true ]]; then
+    keep_final_artifacts
+    printf '\n本地最终文件：\n'
+    ls -ld "$OUTPUT/Nearview Mac.app" "$IOS_IPA"
     echo '仅构建模式：未创建标签、推送代码或发布 GitHub Release。'
     exit 0
 fi
@@ -178,3 +192,6 @@ gh release create "$TAG" "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES" 
     --prerelease \
     --title "近映 ${VERSION}（无签名 App 测试预览）" \
     --notes-file "$NOTES"
+keep_final_artifacts
+printf '\n本地最终文件：\n'
+ls -ld "$OUTPUT/Nearview Mac.app" "$IOS_IPA"
