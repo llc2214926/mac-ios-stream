@@ -8,7 +8,7 @@ import SwiftUI
 private typealias DirectoryEntry = VideoCatalog.Entry
 
 private enum BrowserError: LocalizedError {
-    case invalidPairing, invalidPath, invalidResponse, listingTooLarge, http(Int), downloadHTTP(Int)
+    case invalidPairing, invalidPath, invalidResponse, listingTooLarge, http(Int)
 
     var errorDescription: String? {
         switch self {
@@ -20,8 +20,6 @@ private enum BrowserError: LocalizedError {
         case .http(409): "Mac 的授权设备已达上限，请调高上限或断开已有设备后重试。"
         case .http(404): "视频索引不可用或目录已移除，请确认两端均已更新，并在 Mac 重新开启共享。"
         case .http(let status): "无法读取视频目录（HTTP \(status)），请确认 Mac 仍在共享。"
-        case .downloadHTTP(401): "Mac 拒绝了此设备的下载请求；请重新配对。"
-        case .downloadHTTP(let status): "下载视频失败（HTTP \(status)），请确认 Mac 仍在共享且文件仍存在。"
         }
     }
 }
@@ -153,7 +151,13 @@ private final class BrowserModel: ObservableObject {
     @Published private(set) var showingLocalVideos = false
     @Published private(set) var isDownloading = false
     @Published private(set) var downloadMessage: String?
+    @Published private(set) var downloadBytesWritten: Int64 = 0
+    @Published private(set) var downloadBytesExpected: Int64?
 
+    var downloadFraction: Double {
+        guard let total = downloadBytesExpected, total > 0 else { return 0 }
+        return min(1, Double(downloadBytesWritten) / Double(total))
+    }
     private var payload: PairingPayload?
     private var pinnedPlayer: PinnedAssetPlayer?
     private var playerStatus: AnyCancellable?
@@ -460,15 +464,24 @@ extension BrowserModel {
         guard !showingLocalVideos, !isDownloading, let candidate = payload,
               let file = selectedFile, let url = candidate.url(pathComponents: breadcrumbs + [file]) else { return }
         isDownloading = true
+        downloadBytesWritten = 0
+        downloadBytesExpected = nil
         downloadMessage = "正在下载到本地…"
         Task {
             defer { isDownloading = false }
             do {
-                let destination = try await download(candidate, from: url, named: file)
+                let destination = try await download(candidate, from: url, named: file) { [weak self] written, total in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.downloadBytesWritten = written
+                        self.downloadBytesExpected = total
+                    }
+                }
+                downloadBytesWritten = downloadBytesExpected ?? downloadBytesWritten
                 downloadMessage = "已保存到本地视频：\(destination.lastPathComponent)"
                 if showingLocalVideos { loadLocalVideos() }
             } catch {
-                if case BrowserError.downloadHTTP(401) = error { reject(candidate) }
+                if case PinnedDownloadError.httpStatus(401) = error { reject(candidate) }
                 downloadMessage = BrowserDiagnostics.failureMessage(error)
             }
         }
@@ -632,28 +645,19 @@ private extension BrowserModel {
             }
     }
 
-    func download(_ candidate: PairingPayload, from url: URL, named name: String) async throws -> URL {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 0
-        config.urlCache = nil
-        config.connectionProxyDictionary = [:]
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let delegate = PinnedSessionDelegate(pin: candidate.certificateSHA256, origin: url,
-                                             pinsPublicKey: candidate.version == 2)
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url)
-        request.setValue("Basic \(Data("\(candidate.username):\(candidate.credential)".utf8).base64EncodedString())",
-                         forHTTPHeaderField: "Authorization")
-        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
-        let (temporaryURL, response) = try await session.download(for: request)
+    func download(_ candidate: PairingPayload, from url: URL, named name: String,
+                  progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL {
+        let temporaryURL = try LocalVideoStore.directory()
+            .appendingPathComponent(".nearview-\(UUID().uuidString).partial")
         defer { try? FileManager.default.removeItem(at: temporaryURL) }
-        guard let http = response as? HTTPURLResponse, http.url == url else { throw BrowserError.invalidResponse }
-        guard http.statusCode == 200 else { throw BrowserError.downloadHTTP(http.statusCode) }
+        let total = try await downloadPinnedRange(originURL: url, username: candidate.username,
+                                                  credential: candidate.credential,
+                                                  pin: candidate.certificateSHA256,
+                                                  pinsPublicKey: candidate.version == 2,
+                                                  fileURL: temporaryURL, onProgress: progress)
         try Task.checkCancellation()
         let attributes = try FileManager.default.attributesOfItem(atPath: temporaryURL.path)
-        guard let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0 else {
+        guard (attributes[.size] as? NSNumber)?.int64Value == total, total > 0 else {
             throw LocalVideoError.unavailable
         }
         let destination = try LocalVideoStore.destination(for: name)
@@ -661,7 +665,6 @@ private extension BrowserModel {
         return destination
     }
 }
-
 extension BrowserModel {
     func retry() {
         errorMessage = nil
@@ -783,7 +786,7 @@ private struct BrowserView: View {
                     if let message = model.downloadMessage {
                         Text(message).font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
                     }
-                    if model.isDownloading { ProgressView("正在下载到本地…").padding(.horizontal) }
+                    if model.isDownloading { ProgressView("正在下载到本地… \(Int(model.downloadFraction * 100))%", value: model.downloadFraction).padding(.horizontal) }
                     if let playback = model.vlcPlayback {
                         VLCVideoSurface(playback: playback).frame(height: 240)
                     } else {

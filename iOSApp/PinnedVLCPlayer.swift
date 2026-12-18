@@ -257,7 +257,7 @@ private final class PinnedVLCProxy: @unchecked Sendable {
         delegate = PinnedSessionDelegate(pin: payload.certificateSHA256, origin: originURL,
                                          pinsPublicKey: payload.version == 2)
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForRequest = 120
         config.timeoutIntervalForResource = 0
         config.urlCache = nil
         config.connectionProxyDictionary = [:]
@@ -335,56 +335,11 @@ private final class PinnedVLCProxy: @unchecked Sendable {
                     continue
                 }
                 cancelPrefetch()
-                let fetchUpper = bounds.upper
-                var remote = URLRequest(url: originURL)
-                remote.httpMethod = "GET"
-                remote.setValue(auth, forHTTPHeaderField: "Authorization")
-                remote.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                remote.setValue("bytes=\(cursor)-\(fetchUpper)", forHTTPHeaderField: "Range")
-                remote.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
-                let (bytes, remoteResponse) = try await session.bytes(for: remote)
-                guard let http = remoteResponse as? HTTPURLResponse, http.url == originURL else {
-                    throw VLCProxyError.invalidRemoteResponse
-                }
-                let fetchedLength = fetchUpper - cursor + 1
-                let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
-                guard http.statusCode == 206,
-                      http.value(forHTTPHeaderField: "Content-Range") == "bytes \(cursor)-\(fetchUpper)/\(size)",
-                      http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == fetchedLength,
-                      encoding == nil || encoding == "identity" else {
-                    throw http.statusCode == 206 ? VLCProxyError.invalidRange : VLCProxyError.remoteStatus(http.statusCode)
-                }
-                var buffer = Data()
-                buffer.reserveCapacity(64 * 1_024)
-                var fetched: Int64 = 0
-                for try await byte in bytes {
-                    buffer.append(byte)
-                    if buffer.count == 64 * 1_024 {
-                        try Task.checkCancellation()
-                        guard fetched + Int64(buffer.count) <= fetchedLength else { throw VLCProxyError.invalidRange }
-                        let chunkOffset = cursor + fetched
-                        try await send(buffer, connection)
-                        guard storeCacheData(buffer, at: chunkOffset) else { return }
-                        recordTransfer(buffer.count)
-                        fetched += Int64(buffer.count)
-                        buffer.removeAll(keepingCapacity: true)
-                    }
-                }
-                if !buffer.isEmpty {
-                    try Task.checkCancellation()
-                    guard fetched + Int64(buffer.count) <= fetchedLength else { throw VLCProxyError.invalidRange }
-                    let chunkOffset = cursor + fetched
-                    try await send(buffer, connection)
-                    guard storeCacheData(buffer, at: chunkOffset) else { return }
-                    recordTransfer(buffer.count)
-                    fetched += Int64(buffer.count)
-                }
-                guard fetched == fetchedLength else { throw VLCProxyError.shortRead }
-                cursor += fetched
+                cursor += try await transferRange(from: cursor, through: bounds.upper, length: size, connection: connection)
             }
             startPrefetch(from: bounds.upper + 1, length: size)
         } catch {
-            guard !Task.isCancelled else { connection.cancel(); return }
+            guard !Task.isCancelled, !(error is CancellationError) else { connection.cancel(); return }
             onError(error)
             if !hasResponded {
                 let status = (error as? VLCProxyError).map { value in
@@ -577,6 +532,79 @@ private final class PinnedVLCProxy: @unchecked Sendable {
         defer { transferLock.unlock() }
         defer { transferBytes = 0 }
         return transferBytes
+    }
+}
+
+private extension PinnedVLCProxy {
+    func transferRange(from start: Int64, through end: Int64, length: Int64,
+                       connection: NWConnection) async throws -> Int64 {
+        let total = end - start + 1
+        var fetched: Int64 = 0
+        var retries = 0
+        var lastRetryOffset: Int64 = 0
+        while fetched < total {
+            try Task.checkCancellation()
+            let lower = start + fetched
+            let remaining = end - lower + 1
+            var request = URLRequest(url: originURL)
+            request.httpMethod = "GET"
+            request.setValue(auth, forHTTPHeaderField: "Authorization")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            request.setValue("bytes=\(lower)-\(end)", forHTTPHeaderField: "Range")
+            request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+            do {
+                let (bytes, response) = try await session.bytes(for: request)
+                guard let http = response as? HTTPURLResponse, http.url == originURL else {
+                    throw VLCProxyError.invalidRemoteResponse
+                }
+                let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+                guard http.statusCode == 206,
+                      http.value(forHTTPHeaderField: "Content-Range") == "bytes \(lower)-\(end)/\(length)",
+                      http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == remaining,
+                      encoding == nil || encoding == "identity" else {
+                    throw http.statusCode == 206 ? VLCProxyError.invalidRange : VLCProxyError.remoteStatus(http.statusCode)
+                }
+                var buffer = Data()
+                buffer.reserveCapacity(64 * 1_024)
+                var received: Int64 = 0
+                for try await byte in bytes {
+                    buffer.append(byte)
+                    if buffer.count == 64 * 1_024 {
+                        try Task.checkCancellation()
+                        let count = Int64(buffer.count)
+                        guard received + count <= remaining else { throw VLCProxyError.invalidRange }
+                        try await send(buffer, connection)
+                        guard storeCacheData(buffer, at: lower + received) else { throw CancellationError() }
+                        recordTransfer(buffer.count)
+                        fetched += count
+                        received += count
+                        buffer.removeAll(keepingCapacity: true)
+                    }
+                }
+                if !buffer.isEmpty {
+                    try Task.checkCancellation()
+                    let count = Int64(buffer.count)
+                    guard received + count <= remaining else { throw VLCProxyError.invalidRange }
+                    try await send(buffer, connection)
+                    guard storeCacheData(buffer, at: lower + received) else { throw CancellationError() }
+                    recordTransfer(buffer.count)
+                    fetched += count
+                    received += count
+                }
+                guard received == remaining else { throw URLError(.networkConnectionLost) }
+                retries = 0
+            } catch {
+                if fetched > lastRetryOffset {
+                    retries = 0
+                    lastRetryOffset = fetched
+                }
+                let attempt = retries + 1
+                guard PinnedTransferRetry.shouldRetry(error, attempt: attempt) else { throw error }
+                retries = attempt
+                try await Task.sleep(for: .milliseconds(Int64(PinnedTransferRetry.delay(for: attempt) * 1_000)))
+            }
+        }
+        return fetched
     }
 }
 

@@ -149,7 +149,8 @@ final class PairingGateway: @unchecked Sendable {
                     timer.schedule(deadline: .now() + 2, repeating: 2)
                     timer.setEventHandler { [weak self] in
                         guard let self else { return }
-                        for client in Array(self.clients.values) where Date().timeIntervalSince(client.lastActivity) > (client.parsed ? 30 : 10) { self.close(client) }
+                        // 大文件弱网传输可能短暂停顿，已解析的流允许 2 分钟无数据。
+                        for client in Array(self.clients.values) where Date().timeIntervalSince(client.lastActivity) > (client.parsed ? 120 : 10) { self.close(client) }
                     }
                     self.timer = timer
                     timer.resume()

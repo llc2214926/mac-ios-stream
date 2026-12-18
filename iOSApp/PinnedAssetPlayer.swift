@@ -3,6 +3,20 @@ import Foundation
 import OSLog
 import UniformTypeIdentifiers
 
+private enum AssetTransferRetry {
+    static let maximumAttempts = 5
+
+    static func shouldRetry(_ error: Error, attempt: Int) -> Bool {
+        guard attempt <= maximumAttempts else { return false }
+        let value = error as NSError
+        return value.domain == NSURLErrorDomain && [-1001, -1004, -1005, -1009].contains(value.code)
+    }
+
+    static func delay(for attempt: Int) -> TimeInterval {
+        min(0.5 * pow(2, Double(max(0, attempt - 1))), 8)
+    }
+}
+
 @MainActor
 enum PlaybackDiagnostics {
     private static let logger = Logger(subsystem: "app.nearview.ios", category: "playback")
@@ -226,7 +240,7 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
         }
     }
 
-    private final class RequestState {
+    private final class RequestState: @unchecked Sendable {
         let loadingRequest: AVAssetResourceLoadingRequest
         var contentLength: Int64 = 0
         var lower: Int64 = 0
@@ -234,6 +248,7 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
         var requestedUpper: Int64 = 0
         var nextOffset: Int64 = 0
         var received: Int64 = 0
+        var retryCount = 0
         var task: URLSessionDataTask?
         init(_ request: AVAssetResourceLoadingRequest) { loadingRequest = request }
     }
@@ -262,7 +277,7 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
         delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.underlyingQueue = queue
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForRequest = 120
         session = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 1, repeating: .seconds(1), leeway: .milliseconds(100))
@@ -306,10 +321,12 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         didCancel request: AVAssetResourceLoadingRequest) {
         let key = ObjectIdentifier(request)
-        guard let state = requests.removeValue(forKey: key), let task = state.task else { return }
-        taskRequests.removeValue(forKey: task.taskIdentifier)
-        taskKinds.removeValue(forKey: task.taskIdentifier)
-        task.cancel()
+        guard let state = requests.removeValue(forKey: key) else { return }
+        if let task = state.task {
+            taskRequests.removeValue(forKey: task.taskIdentifier)
+            taskKinds.removeValue(forKey: task.taskIdentifier)
+            task.cancel()
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
@@ -407,6 +424,7 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
         memoryBuffer.store(data, at: absoluteStart)
         state.nextOffset = absoluteStart + Int64(data.count)
         state.received = total
+        state.retryCount = 0
         receivedByteCount += Double(data.count)
     }
 
@@ -417,8 +435,10 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
         let kind = taskKinds.removeValue(forKey: taskID)
         state.task = nil
         if let error {
+            if let kind, retry(key, state: state, kind: kind, error: error) { return }
             finish(key, error: error)
         } else if kind == .head {
+            state.retryCount = 0
             guard let data = state.loadingRequest.dataRequest else { finish(key); return }
             let lower = max(data.requestedOffset, data.currentOffset)
             guard lower >= 0, lower < state.contentLength else {
@@ -446,11 +466,29 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
             continueLoading(key, state)
         } else {
             guard state.received == state.upper - state.lower + 1 else {
+                if retry(key, state: state, kind: .range, error: URLError(.networkConnectionLost)) { return }
                 finish(key, error: MediaError.invalidRange)
                 return
             }
+            state.retryCount = 0
             continueLoading(key, state)
         }
+    }
+
+    private func retry(_ key: ObjectIdentifier, state: RequestState, kind: TaskKind, error: Error) -> Bool {
+        let attempt = state.retryCount + 1
+        guard AssetTransferRetry.shouldRetry(error, attempt: attempt) else { return false }
+        state.retryCount = attempt
+        if kind == .range {
+            state.lower = state.nextOffset
+            state.upper = state.requestedUpper
+            state.received = 0
+        }
+        queue.asyncAfter(deadline: .now() + AssetTransferRetry.delay(for: attempt)) { [weak self] in
+            guard let self, !isInvalidated, requests[key] === state else { return }
+            start(kind, state: state)
+        }
+        return true
     }
 
     private func continueLoading(_ key: ObjectIdentifier, _ state: RequestState) {
