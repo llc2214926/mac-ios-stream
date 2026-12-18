@@ -625,6 +625,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     @Published private(set) var currentTime = 0.0
     @Published private(set) var duration = 0.0
     @Published private(set) var isPlaying = false
+    @Published private(set) var canControl = false
     @Published private(set) var status = "正在准备播放器…"
 
     static func requiresReauthorization(_ error: Error) -> Bool {
@@ -644,6 +645,12 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     private var didReportError = false
     private var didSelectVideoTrack = false
     private var didLogVideoOutput = false
+    private var didStop = false
+    private var didIssuePlay = false
+    private var hasStartedPlayback = false
+    private var didRetryStalledStart = false
+    private var bufferingSince: TimeInterval?
+    private var lastLoggedState: Int?
 
     init(originURL: URL, filename: String, payload: PairingPayload,
          onError: @escaping @Sendable (Error) -> Void,
@@ -672,6 +679,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
     func start() async throws {
         do {
+            guard !didStop else { throw CancellationError() }
             let url: URL
             if let proxy {
                 url = try await proxy.start()
@@ -681,6 +689,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 throw VLCProxyError.invalidRemoteResponse
             }
             try Task.checkCancellation()
+            guard !didStop else { throw CancellationError() }
             let media = VLCMedia(url: url)
             if proxy != nil {
                 media.addOption(":network-caching=500")
@@ -689,6 +698,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             player.media = media
             playbackRequested = true
             status = "正在加载视频…"
+            self.logger.info("VLC media assigned remote=\(self.proxy != nil) extension=\(url.pathExtension, privacy: .public)")
             timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.refreshState() }
             }
@@ -724,6 +734,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     }
 
     private func updateDrawableMount() {
+        guard !didStop else { return }
         guard let container = fullscreenContainer ?? inlineContainer else {
             player.drawable = nil
             return
@@ -732,23 +743,37 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         if (player.drawable as? UIView) !== container { player.drawable = container }
         guard playbackRequested else { return }
         playbackRequested = false
+        didIssuePlay = true
+        bufferingSince = ProcessInfo.processInfo.systemUptime
+        logger.info("VLC play requested after drawable mount")
         player.play()
     }
 
     func togglePlayback() {
+        guard canControl else {
+            logger.error("Ignored playback toggle after player became unavailable")
+            return
+        }
         if player.isPlaying { player.pause() }
-        else { player.play() }
+        else {
+            didIssuePlay = true
+            didRetryStalledStart = false
+            bufferingSince = ProcessInfo.processInfo.systemUptime
+            player.play()
+        }
         refreshState()
     }
 
     func seek(to seconds: Double) {
-        guard player.isSeekable, seconds.isFinite else { return }
+        guard canControl, player.isSeekable, seconds.isFinite else { return }
         let value = min(max(seconds * 1_000, 0), Double(Int32.max))
         player.time = VLCTime(int: Int32(value.rounded()))
         refreshState()
     }
 
     func stop() {
+        guard !didStop else { return }
+        didStop = true
         timer?.invalidate()
         timer = nil
         player.delegate = nil
@@ -759,6 +784,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         inlineContainer = nil
         fullscreenContainer = nil
         isPlaying = false
+        canControl = false
         status = "已停止"
     }
 
@@ -771,205 +797,74 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     }
 
     private func refreshState() {
+        guard !didStop else { return }
         currentTime = max(0, Double(player.time.intValue) / 1_000)
         duration = max(0, Double(player.media?.length.intValue ?? 0) / 1_000)
         isPlaying = player.isPlaying
+        let state = player.state
+        canControl = state == .playing || state == .paused
+        if lastLoggedState != state.rawValue {
+            lastLoggedState = state.rawValue
+            logger.info("VLC state changed: \(state.rawValue)")
+        }
         if !didSelectVideoTrack, player.numberOfVideoTracks > 0, player.currentVideoTrackIndex < 0,
            let track = player.videoTrackIndexes.compactMap({ ($0 as? NSNumber)?.int32Value }).first(where: { $0 >= 0 }) {
             didSelectVideoTrack = true
             logger.notice("VLC has video tracks but none selected; selecting track \(track)")
             player.currentVideoTrackIndex = track
         }
-        switch player.state {
-        case .opening, .buffering: status = "正在缓冲视频…"
+        switch state {
+        case .opening, .buffering:
+            status = "正在缓冲视频…"
+            if didIssuePlay || hasStartedPlayback {
+                if bufferingSince == nil { bufferingSince = ProcessInfo.processInfo.systemUptime }
+                let elapsed = ProcessInfo.processInfo.systemUptime - (bufferingSince ?? ProcessInfo.processInfo.systemUptime)
+                if elapsed >= 12, !didRetryStalledStart {
+                    didRetryStalledStart = true
+                    didIssuePlay = true
+                    bufferingSince = ProcessInfo.processInfo.systemUptime
+                    logger.error("VLC buffering stalled for 12s; retrying play once")
+                    player.play()
+                } else if didRetryStalledStart && elapsed >= 12 {
+                    reportPlaybackError(NSError(domain: "NearviewVLCPlayback", code: -1001,
+                                                userInfo: [NSLocalizedDescriptionKey: "VLC remained buffered after a retry. Check the media format and playback proxy connection."]))
+                }
+            }
         case .playing:
+            status = "正在播放视频"
+            didIssuePlay = false
+            hasStartedPlayback = true
+            didRetryStalledStart = false
+            bufferingSince = nil
             if !didLogVideoOutput {
                 didLogVideoOutput = true
                 let size = player.videoSize
-                let tracks = player.numberOfVideoTracks
-                let selected = player.currentVideoTrackIndex
-                let output = player.hasVideoOut
                 let dimensions = "\(Int(size.width))x\(Int(size.height))"
-                logger.info("VLC video: tracks=\(tracks), selected=\(selected), output=\(output), size=\(dimensions)")
+                logger.info("VLC video: tracks=\(self.player.numberOfVideoTracks), selected=\(self.player.currentVideoTrackIndex), output=\(self.player.hasVideoOut), size=\(dimensions)")
             }
-            status = "正在播放视频"
-        case .paused: status = "已暂停"
-        case .ended: status = "播放完成"
+        case .paused:
+            status = "已暂停"
+            didIssuePlay = false
+            bufferingSince = nil
+        case .ended:
+            status = "播放完成"
+            didIssuePlay = false
+            bufferingSince = nil
         case .error:
             status = "播放失败"
-            if !didReportError {
-                didReportError = true
-                onError(NSError(domain: "MobileVLCKit", code: Int(player.state.rawValue),
-                                userInfo: [NSLocalizedDescriptionKey: "VLC 无法解码此视频的音视频流。请检查编码是否受 VLC 支持以及文件是否完整。"]))
-            }
+            didIssuePlay = false
+            hasStartedPlayback = false
+            bufferingSince = nil
+            reportPlaybackError(NSError(domain: "MobileVLCKit", code: Int(state.rawValue),
+                                        userInfo: [NSLocalizedDescriptionKey: "VLC 无法解码此视频的音视频流。请检查编码是否受 VLC 支持以及文件是否完整。"]))
         default: break
         }
     }
-}
 
-@MainActor
-private final class VLCVideoContainer: UIView {
-    weak var playback: PinnedVLCPlayback?
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        playback?.setInlineContainer(self)
-    }
-}
-
-@MainActor
-struct VLCVideoSurface: UIViewRepresentable {
-    let playback: PinnedVLCPlayback
-
-    func makeCoordinator() -> Coordinator { Coordinator(playback) }
-
-    func makeUIView(context: Context) -> UIView {
-        let view = VLCVideoContainer()
-        view.backgroundColor = .black
-        view.playback = playback
-        playback.setInlineContainer(view)
-        return view
-    }
-
-    func updateUIView(_ view: UIView, context: Context) {
-        playback.setInlineContainer(view)
-    }
-
-    static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
-        coordinator.playback.clearInlineContainer(view)
-    }
-
-    @MainActor
-    final class Coordinator {
-        let playback: PinnedVLCPlayback
-        init(_ playback: PinnedVLCPlayback) { self.playback = playback }
-    }
-}
-
-
-@MainActor
-struct VLCPlaybackControls: View {
-    @ObservedObject var playback: PinnedVLCPlayback
-
-    var body: some View {
-        VStack(spacing: 8) {
-            Slider(value: Binding(get: { playback.currentTime }, set: { playback.seek(to: $0) }),
-                   in: 0...max(playback.duration, 1))
-                .disabled(playback.duration <= 0)
-                .accessibilityLabel("播放进度")
-            HStack {
-                Text(playback.currentTime.formatted(.number.precision(.fractionLength(0))))
-                Spacer()
-                Text(playback.status).lineLimit(1)
-                Spacer()
-                Text(playback.duration.formatted(.number.precision(.fractionLength(0))))
-                Button(playback.isPlaying ? "暂停" : "播放") { playback.togglePlayback() }
-                    .accessibilityLabel(playback.isPlaying ? "暂停播放" : "继续播放")
-            }
-            .font(.caption.monospacedDigit())
-        }
-    }
-}
-
-@MainActor
-struct VLCFullscreenPlayback: View {
-    let playback: PinnedVLCPlayback
-    let onClose: () -> Void
-
-    var body: some View {
-        VLCFullscreenSurface(playback: playback)
-            .ignoresSafeArea()
-            .overlay(alignment: .topLeading) {
-                Button(action: onClose) {
-                    Image(systemName: "xmark").font(.headline)
-                        .foregroundStyle(.white).padding(12)
-                        .background(.black.opacity(0.65), in: Circle())
-                }
-                .padding(20)
-                .accessibilityLabel("退出全屏")
-            }
-            .overlay(alignment: .bottom) {
-                VLCPlaybackControls(playback: playback)
-                    .padding(.horizontal, 28).padding(.bottom, 24)
-                    .foregroundStyle(.white)
-                    .background(LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
-            }
-            .background(.black)
-    }
-}
-
-@MainActor
-private struct VLCFullscreenSurface: UIViewControllerRepresentable {
-    let playback: PinnedVLCPlayback
-
-    func makeUIViewController(context: Context) -> VLCFullscreenViewController {
-        VLCFullscreenViewController(playback: playback)
-    }
-
-    func updateUIViewController(_ controller: VLCFullscreenViewController, context: Context) {
-        controller.attach()
-    }
-
-    static func dismantleUIViewController(_ controller: VLCFullscreenViewController, coordinator: ()) {
-        controller.detach()
-    }
-}
-
-@MainActor
-private final class VLCFullscreenViewController: UIViewController {
-    let playback: PinnedVLCPlayback
-    private weak var playbackScene: UIWindowScene?
-    private var previousOrientation: UIInterfaceOrientationMask = .portrait
-
-    init(playback: PinnedVLCPlayback) {
-        self.playback = playback
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-
-    override func loadView() {
-        let view = UIView()
-        view.backgroundColor = .black
-        self.view = view
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        attach()
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        attach()
-    }
-
-    func attach() {
-        playback.setFullscreenContainer(view)
-    }
-
-    func detach() {
-        if isViewLoaded { playback.clearFullscreenContainer(view) }
-    }
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        guard playbackScene == nil, let scene = view.window?.windowScene else { return }
-        playbackScene = scene
-        switch scene.interfaceOrientation {
-        case .landscapeLeft: previousOrientation = .landscapeLeft
-        case .landscapeRight: previousOrientation = .landscapeRight
-        case .portraitUpsideDown: previousOrientation = .portraitUpsideDown
-        default: previousOrientation = .portrait
-        }
-        setNeedsUpdateOfSupportedInterfaceOrientations()
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape))
-    }
-
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
-        playbackScene?.requestGeometryUpdate(.iOS(interfaceOrientations: previousOrientation))
-        playbackScene = nil
-        detach()
+    private func reportPlaybackError(_ error: Error) {
+        guard !didReportError else { return }
+        didReportError = true
+        status = "播放失败"
+        onError(error)
     }
 }

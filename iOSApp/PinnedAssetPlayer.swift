@@ -21,14 +21,22 @@ private enum AssetTransferRetry {
 enum PlaybackDiagnostics {
     private static let logger = Logger(subsystem: "app.nearview.ios", category: "playback")
 
-    static func inspectVideoTracks(_ item: AVPlayerItem) async {
+    static func inspectVideoTracks(_ item: AVPlayerItem) async -> Bool {
         do {
             let tracks = try await item.asset.loadTracks(withMediaType: .video)
             var formats: [String] = []
+            var hasHEVCMain10 = false
             for track in tracks {
                 let size = try await track.load(.naturalSize)
                 let descriptions = try await track.load(.formatDescriptions)
-                let codecs = descriptions.map { String(format: "%08X", CMFormatDescriptionGetMediaSubType($0)) }
+                let codecs = descriptions.map { description -> String in
+                    let subtype = CMFormatDescriptionGetMediaSubType(description)
+                    let isHEVC = subtype == kCMVideoCodecType_HEVC || subtype == 0x68657631
+                    let bitDepth = CMFormatDescriptionGetExtension(description, extensionKey: kCMFormatDescriptionExtension_BitsPerComponent) as? NSNumber
+                    hasHEVCMain10 = hasHEVCMain10 || (isHEVC && bitDepth.map { $0.intValue > 8 } == true)
+                    return String(format: "%08X%@%@", subtype, isHEVC ? "/HEVC" : "",
+                                  bitDepth.map { "/\($0.intValue)-bit" } ?? "")
+                }
                 formats.append("\(Int(size.width))x\(Int(size.height)) [\(codecs.joined(separator: ","))]")
             }
             let group = try await item.asset.loadMediaSelectionGroup(for: .visual)
@@ -40,9 +48,11 @@ enum PlaybackDiagnostics {
             }
             let presentation = "\(Int(item.presentationSize.width))x\(Int(item.presentationSize.height))"
             logger.info("AVPlayer video diagnostic: tracks=\(tracks.count), selected=\(selected), presentation=\(presentation), formats=\(formats.joined(separator: "; "), privacy: .public)")
+            return hasHEVCMain10
         } catch {
             let value = error as NSError
             logger.error("AVPlayer track inspection failed: \(value.domain, privacy: .public) (\(value.code)) \(value.localizedDescription, privacy: .private)")
+            return false
         }
     }
 }
@@ -388,7 +398,7 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
             guard http.statusCode == 206,
                   http.value(forHTTPHeaderField: "Content-Range") == expectedRange,
                   http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == expectedLength,
-                  http.value(forHTTPHeaderField: "Content-Encoding") == nil else {
+                  http.value(forHTTPHeaderField: "Content-Encoding").map({ $0.lowercased() == "identity" }) ?? true else {
                 completionHandler(.cancel)
                 finish(key, error: MediaError.invalidRange)
                 return

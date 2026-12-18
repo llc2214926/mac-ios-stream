@@ -5,8 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="llc2214926/mac-ios-stream"
 BRANCH="master"
 VERSION="0.3.1"
-BUILD_NUMBER="7"
-PREVIEW="preview.4"
+BUILD_NUMBER="8"
+PREVIEW="preview.5"
 TAG="v${VERSION}-${PREVIEW}"
 OUTPUT="$ROOT/build/release/packages/$TAG"
 LOG_DIR="$ROOT/build/release/logs"
@@ -42,7 +42,7 @@ if printf '%s\n' "$changed_paths" | grep -Ei '(^|/)(tests?|verification|fixtures
 fi
 
 mkdir -p "$OUTPUT" "$LOG_DIR"
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/nearview-unsigned-${TAG}.XXXXXX")"
+STAGE="$(mktemp -d "$ROOT/build/release/.nearview-unsigned-${TAG}.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
 keep_final_artifacts() {
@@ -61,7 +61,7 @@ build_archive() {
     local derived="$STAGE/DerivedData-$platform"
     local log="$LOG_DIR/$TAG-$platform.log"
     printf '构建 %s Release（无分发签名），日志：%s\n' "$scheme" "$log"
-    if ! xcodebuild archive \
+    if ! TMPDIR=/tmp xcodebuild archive \
         -project "$ROOT/Nearview.xcodeproj" \
         -scheme "$scheme" \
         -configuration Release \

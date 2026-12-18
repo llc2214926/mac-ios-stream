@@ -7,70 +7,6 @@ import SwiftUI
 
 private typealias DirectoryEntry = VideoCatalog.Entry
 
-private enum BrowserError: LocalizedError {
-    case invalidPairing, invalidPath, invalidResponse, listingTooLarge, http(Int)
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidPairing: "配对信息无效，请重新扫描 Mac 上的二维码。"
-        case .invalidPath: "服务器返回了无效的文件路径。"
-        case .invalidResponse: "服务器响应格式无效。"
-        case .listingTooLarge: "此目录的文件列表过大，请将文件分到子文件夹后重试。"
-        case .http(401): "设备授权已失效，请扫描 Mac 上新的配对码。"
-        case .http(409): "Mac 的授权设备已达上限，请调高上限或断开已有设备后重试。"
-        case .http(404): "视频索引不可用或目录已移除，请确认两端均已更新，并在 Mac 重新开启共享。"
-        case .http(let status): "无法读取视频目录（HTTP \(status)），请确认 Mac 仍在共享。"
-        }
-    }
-}
-
-private enum BrowserDiagnostics {
-    static func failureMessage(_ error: Error) -> String {
-        if let error = error as? BrowserError { return error.localizedDescription }
-        let value = error as NSError
-        if value.domain == NSCocoaErrorDomain, value.code == CocoaError.coderReadCorrupt.rawValue {
-            return "配对信息或服务器目录数据不完整。重新扫描 Mac 当前显示的配对码；如果错误发生在读取目录时，请在 Mac 重新开启共享。\n诊断码：\(value.domain) (\(value.code))"
-        }
-        if value.domain == NSURLErrorDomain {
-            let message: String
-            switch value.code {
-            case -1001: message = "连接超时。确认两端连接同一 Wi-Fi/局域网，Mac 共享仍开启，且没有访客网络隔离。"
-            case -1003: message = "无法找到 Mac 的网络地址。确认 Mac 和 iPhone 在同一局域网后重试。"
-            case -1004: message = "无法连接到 Mac 的共享服务。检查 Mac 是否仍在共享，或重新开启共享。"
-            case -1005: message = "局域网连接中断。检查 Wi-Fi 信号后重试。"
-            case -1009: message = "网络当前不可用。连接到与 Mac 相同的 Wi-Fi/局域网后重试。"
-            case -1011: message = "Mac 返回了无效的网络响应。请更新两端应用并重新开启共享。"
-            case -1022: message = "iOS 网络安全策略阻止了连接。请更新应用，并确认连接使用近映提供的安全地址。"
-            case -1206...(-1200): message = "Mac 的安全身份验证失败。确认扫描的是当前 Mac 配对码、Mac 时间正确，并重新开启共享后再配对。"
-            default: message = value.localizedDescription
-            }
-            return "\(message)\n诊断码：\(value.domain) (\(value.code))"
-        }
-        if value.domain == AVFoundationErrorDomain {
-            let message: String
-            switch value.code {
-            case -11828: message = "iOS 播放器无法识别此视频容器。请使用 MP4（H.264 视频、AAC 音频）格式。"
-            case -11829: message = "视频容器或索引无法解析。文件可能不完整或格式不受 iOS 支持。"
-            case -11833: message = "iOS 没有可用的解码器处理此视频/音频编码。请将副本转换为 H.264 视频和 AAC 音频。"
-            case -11821: message = "视频数据解码失败。文件可能损坏，或使用了 iOS 不支持的编码/参数。"
-            case -11849: message = "播放器无法读取媒体数据。检查 Mac 共享、局域网连接及文件是否可完整读取。"
-            case -11863: message = "视频源已不可用。确认文件未被移动或删除，并重新开启 Mac 共享。"
-            default: message = value.localizedDescription
-            }
-            let reason = value.localizedFailureReason.map { "\n原因：\($0)" } ?? ""
-            let underlying = (value.userInfo[NSUnderlyingErrorKey] as? NSError).map {
-                "\n底层错误：\($0.localizedDescription)（\($0.domain) \($0.code)）"
-            } ?? ""
-            return "\(message)\(reason)\(underlying)\n诊断码：\(value.domain) (\(value.code))"
-        }
-        let reason = value.localizedFailureReason.map { "\n原因：\($0)" } ?? ""
-        let underlying = (value.userInfo[NSUnderlyingErrorKey] as? NSError).map {
-            "\n底层错误：\($0.localizedDescription)（\($0.domain) \($0.code)）"
-        } ?? ""
-        return "\(value.localizedDescription)\(reason)\(underlying)\n诊断码：\(value.domain) (\(value.code))"
-    }
-}
-
 private enum LocalVideoError: LocalizedError {
     case invalidName, unavailable
 
@@ -161,6 +97,8 @@ private final class BrowserModel: ObservableObject {
     private var payload: PairingPayload?
     private var pinnedPlayer: PinnedAssetPlayer?
     private var playerStatus: AnyCancellable?
+    private var playerTimeControlStatus: AnyCancellable?
+    private var playerStallTask: Task<Void, Never>?
     private var diagnosedPlayerItem: ObjectIdentifier?
     private var directoryTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
@@ -170,7 +108,7 @@ private final class BrowserModel: ObservableObject {
     private var directoryNeedsRetry = false
     private static let profileAccount = "ios-pairing-v2"
     private static func usesVLC(for filename: String) -> Bool {
-        !["m4v", "mov"].contains((filename as NSString).pathExtension.lowercased())
+        !["mp4", "m4v", "mov"].contains((filename as NSString).pathExtension.lowercased())
     }
     private let logger = Logger(subsystem: "app.nearview.ios", category: "browser")
 
@@ -316,7 +254,11 @@ private final class BrowserModel: ObservableObject {
     private func closePlayer() {
         if selectedFile != nil { logger.notice("Closing selected player") }
         playbackID = UUID()
+        diagnosedPlayerItem = nil
         playerStatus = nil
+        playerTimeControlStatus = nil
+        playerStallTask?.cancel()
+        playerStallTask = nil
         pinnedPlayer?.stop()
         pinnedPlayer = nil
         vlcPlayback?.stop()
@@ -328,11 +270,13 @@ private final class BrowserModel: ObservableObject {
     private func openPlayer() {
         guard let payload, let file = selectedFile else { return }
         if Self.usesVLC(for: file) { openVLCPlayer(); return }
-        playerStatus = nil
-        pinnedPlayer?.stop()
         let id = UUID()
         playbackID = id
         transferRate = 0
+        playerStatus = nil
+        playerTimeControlStatus = nil
+        playerStallTask?.cancel()
+        playerStallTask = nil
         logger.info("Preparing AVPlayer item")
         let pinned = PinnedAssetPlayer(payload, pathSegments: breadcrumbs + [file]) { [weak self] rate in
             Task { @MainActor [weak self] in
@@ -349,7 +293,8 @@ private final class BrowserModel: ObservableObject {
             errorMessage = "无法建立安全的播放连接。"
             return
         }
-        observePlayer(item)
+        let onHEVCFallback: @MainActor () -> Void = { [weak self] in self?.openVLCPlayer() }
+        observePlayer(item, playbackID: id, onHEVCFallback: onHEVCFallback)
     }
 
     private func loadDirectory() {
@@ -513,15 +458,18 @@ private extension BrowserModel {
     }
 
     func openVLCPlayer(_ url: URL, candidate: PairingPayload?) {
+        let id = UUID()
+        playbackID = id
+        transferRate = 0
         playerStatus = nil
+        playerTimeControlStatus = nil
+        playerStallTask?.cancel()
+        playerStallTask = nil
         pinnedPlayer?.stop()
         pinnedPlayer = nil
         vlcPlayback?.stop()
         vlcPlayback = nil
         player = nil
-        let id = UUID()
-        playbackID = id
-        transferRate = 0
         let onError: @Sendable (Error) -> Void = { [weak self] error in
             Task { @MainActor [weak self] in
                 guard let self, self.playbackID == id else { return }
@@ -609,28 +557,38 @@ private extension BrowserModel {
             errorMessage = "无法打开本地视频。"
             return
         }
-        observePlayer(item)
+        let onHEVCFallback: @MainActor () -> Void = { [weak self] in self?.openVLCPlayer(url, candidate: nil) }
+        observePlayer(item, playbackID: playbackID, onHEVCFallback: onHEVCFallback)
     }
 
-    func observePlayer(_ item: AVPlayerItem) {
+    func observePlayer(_ item: AVPlayerItem, playbackID id: UUID, onHEVCFallback: @escaping @MainActor () -> Void) {
         playerStatus = item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak item] value in
-                guard let self else { return }
+                guard let self, let item, self.playbackID == id, self.player?.currentItem === item else { return }
                 switch value {
                 case .readyToPlay:
                     self.logger.info("AVPlayer is ready to play")
-                    self.status = "播放就绪"
-                    if let item, self.diagnosedPlayerItem != ObjectIdentifier(item) {
-                        self.diagnosedPlayerItem = ObjectIdentifier(item)
-                        Task { @MainActor [weak item] in
-                            guard let item else { return }
-                            await PlaybackDiagnostics.inspectVideoTracks(item)
+                    guard self.diagnosedPlayerItem != ObjectIdentifier(item) else { break }
+                    self.diagnosedPlayerItem = ObjectIdentifier(item)
+                    self.status = "正在检查视频格式…"
+                    Task { @MainActor [weak self, weak item] in
+                        guard let self, let item, self.playbackID == id, self.player?.currentItem === item else { return }
+                        if await PlaybackDiagnostics.inspectVideoTracks(item) {
+                            guard self.playbackID == id, self.player?.currentItem === item else { return }
+                            self.logger.notice("HEVC Main 10 asset detected; switching to VLC")
+                            onHEVCFallback()
+                        } else {
+                            guard self.playbackID == id, self.player?.currentItem === item else { return }
+                            self.status = "正在播放视频"
+                            self.player?.play()
                         }
                     }
                 case .failed:
+                    self.playerStallTask?.cancel()
+                    self.playerStallTask = nil
                     self.status = "播放失败"
-                    if let error = item?.error {
+                    if let error = item.error {
                         self.errorMessage = BrowserDiagnostics.failureMessage(error)
                         self.logFailure(error, operation: "playback")
                     } else {
@@ -640,6 +598,33 @@ private extension BrowserModel {
                     self.pinnedPlayer?.stop()
                 default:
                     self.status = "正在加载视频…"
+                }
+            }
+        playerTimeControlStatus = player?.publisher(for: \.timeControlStatus)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] value in
+                guard let self, let item, self.playbackID == id, self.player?.currentItem === item else { return }
+                switch value {
+                case .waitingToPlayAtSpecifiedRate:
+                    self.status = "正在缓冲视频…"
+                    self.logger.notice("AVPlayer waiting to play; reason=\(self.player?.reasonForWaitingToPlay?.rawValue ?? "unknown", privacy: .public)")
+                    guard self.playerStallTask == nil else { break }
+                    self.playerStallTask = Task { @MainActor [weak self, weak item] in
+                        do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                        guard let self, let item, self.playbackID == id,
+                              self.player?.currentItem === item,
+                              self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+                        self.logger.error("AVPlayer stalled for 10 seconds; retrying this item with VLC")
+                        onHEVCFallback()
+                    }
+                case .playing:
+                    self.playerStallTask?.cancel()
+                    self.playerStallTask = nil
+                    self.status = "正在播放视频"
+                case .paused:
+                    self.playerStallTask?.cancel()
+                    self.playerStallTask = nil
+                @unknown default: break
                 }
             }
     }
@@ -775,7 +760,7 @@ private struct BrowserView: View {
                         Button("全屏横屏", systemImage: "arrow.up.left.and.arrow.down.right") {
                             showFullscreen = true
                         }
-                        .disabled(model.player == nil && model.vlcPlayback == nil)
+                        .disabled(model.vlcPlayback.map { !$0.canControl } ?? (model.player?.currentItem?.status != .readyToPlay))
                         if !model.showingLocalVideos {
                             Button("下载到本地", systemImage: "arrow.down.to.line") { model.downloadSelected() }
                                 .disabled(model.isDownloading)
