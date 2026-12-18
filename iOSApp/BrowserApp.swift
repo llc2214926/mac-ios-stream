@@ -169,10 +169,12 @@ private final class BrowserModel: ObservableObject {
     private var didRestore = false
     private var directoryNeedsRetry = false
     private static let profileAccount = "ios-pairing-v2"
+    private static func usesVLC(for filename: String) -> Bool {
+        !["mp4", "m4v", "mov"].contains((filename as NSString).pathExtension.lowercased())
+    }
     private let logger = Logger(subsystem: "app.nearview.ios", category: "browser")
 
     deinit { directoryTask?.cancel(); heartbeatTask?.cancel() }
-
     func restore() {
         guard !didRestore else { return }
         didRestore = true
@@ -291,7 +293,7 @@ private final class BrowserModel: ObservableObject {
             loadDirectory()
         } else {
             selectedFile = entry.name
-            if (entry.name as NSString).pathExtension.lowercased() == "mkv" {
+            if Self.usesVLC(for: entry.name) {
                 openVLCPlayer()
             } else {
                 openPlayer()
@@ -323,13 +325,9 @@ private final class BrowserModel: ObservableObject {
         transferRate = 0
         selectedFile = nil
     }
-
     private func openPlayer() {
         guard let payload, let file = selectedFile else { return }
-        guard (file as NSString).pathExtension.lowercased() != "mkv" else {
-            openVLCPlayer()
-            return
-        }
+        if Self.usesVLC(for: file) { openVLCPlayer(); return }
         playerStatus = nil
         pinnedPlayer?.stop()
         let id = UUID()
@@ -531,7 +529,7 @@ private extension BrowserModel {
                     self.reject(candidate)
                     return
                 }
-                self.logFailure(error, operation: candidate == nil ? "local MKV playback" : "MKV playback")
+                self.logFailure(error, operation: candidate == nil ? "local VLC playback" : "VLC playback")
                 self.errorMessage = BrowserDiagnostics.failureMessage(error)
                 self.status = "播放失败"
                 self.vlcPlayback?.stop()
@@ -546,8 +544,9 @@ private extension BrowserModel {
         do {
             let playback: PinnedVLCPlayback
             if let candidate {
-                playback = try PinnedVLCPlayback(originURL: url, payload: candidate,
-                                                 onError: onError, onTransferRate: onTransferRate)
+                playback = try PinnedVLCPlayback(originURL: url, filename: selectedFile ?? url.lastPathComponent,
+                                                 payload: candidate, onError: onError,
+                                                 onTransferRate: onTransferRate)
             } else {
                 playback = PinnedVLCPlayback(localURL: url, onError: onError, onTransferRate: onTransferRate)
             }
@@ -560,14 +559,14 @@ private extension BrowserModel {
                     status = playback.status
                 } catch {
                     guard playbackID == id else { playback.stop(); return }
-                    logFailure(error, operation: candidate == nil ? "start local MKV playback" : "start MKV playback")
+                    logFailure(error, operation: candidate == nil ? "start local VLC playback" : "start VLC playback")
                     errorMessage = BrowserDiagnostics.failureMessage(error)
                     status = "播放失败"
                     playback.stop()
                 }
             }
         } catch {
-            logFailure(error, operation: candidate == nil ? "create local MKV player" : "create MKV player")
+            logFailure(error, operation: candidate == nil ? "create local VLC player" : "create VLC player")
             errorMessage = BrowserDiagnostics.failureMessage(error)
             status = "播放失败"
         }
@@ -595,7 +594,7 @@ private extension BrowserModel {
         errorMessage = nil
         downloadMessage = nil
         selectedFile = entry.name
-        if (entry.name as NSString).pathExtension.lowercased() == "mkv" {
+        if Self.usesVLC(for: entry.name) {
             openVLCPlayer(url, candidate: nil)
         } else {
             openLocalPlayer(url)
@@ -674,7 +673,7 @@ extension BrowserModel {
                 let url = try LocalVideoStore.fileURL(named: file)
                 closePlayer()
                 selectedFile = file
-                if (file as NSString).pathExtension.lowercased() == "mkv" {
+                if Self.usesVLC(for: file) {
                     openVLCPlayer(url, candidate: nil)
                 } else {
                     openLocalPlayer(url)
@@ -878,7 +877,6 @@ private struct BrowserView: View {
             if phase == .background { model.stopPlaybackForBackground() }
         }
     }
-
     private var fullscreenCloseButton: some View {
         Button { showFullscreen = false } label: {
             Image(systemName: "xmark").font(.headline)
@@ -953,7 +951,6 @@ private struct BrowserView: View {
         }
     }
 }
-
 
 @MainActor
 private struct FullscreenVideoPlayer: UIViewControllerRepresentable {

@@ -5,6 +5,7 @@ import Network
 import OSLog
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 private enum VLCProxyError: LocalizedError {
     case invalidRequest, unauthorizedLocalRequest, unsupportedMethod, missingFileLength
@@ -33,12 +34,12 @@ private struct VLCProxyRequest {
 }
 
 private enum VLCProxyRequestParser {
-    static func parse(_ data: Data, token: String) throws -> VLCProxyRequest {
+    static func parse(_ data: Data, token: String, fileExtension: String) throws -> VLCProxyRequest {
         guard let text = String(data: data, encoding: .ascii) else { throw VLCProxyError.invalidRequest }
         let lines = text.components(separatedBy: "\r\n")
         let parts = (lines.first ?? "").split(separator: " ")
         guard parts.count == 3, (parts[2] == "HTTP/1.0" || parts[2] == "HTTP/1.1"),
-              parts[1] == "/\(token)/video.mkv" else { throw VLCProxyError.unauthorizedLocalRequest }
+              parts[1] == "/\(token)/video.\(fileExtension)" else { throw VLCProxyError.unauthorizedLocalRequest }
         let method = String(parts[0])
         guard method == "GET" || method == "HEAD" else { throw VLCProxyError.unsupportedMethod }
         var headers: [String: String] = [:]
@@ -66,6 +67,7 @@ private final class VLCProxyClient: @unchecked Sendable {
 private final class VLCProxyServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.nearview.ios.vlc-proxy")
     private let token: String
+    private let fileExtension: String
     private var listener: NWListener?
     private var continuation: CheckedContinuation<URL, Error>?
     private var clients: [UUID: VLCProxyClient] = [:]
@@ -74,8 +76,9 @@ private final class VLCProxyServer: @unchecked Sendable {
     private var requestHandler: (@Sendable (VLCProxyRequest, NWConnection) -> Task<Void, Never>)?
     private let timeoutHandler: (@Sendable () -> Void)?
 
-    init(token: String, timeoutHandler: (@Sendable () -> Void)? = nil) {
+    init(token: String, fileExtension: String, timeoutHandler: (@Sendable () -> Void)? = nil) {
         self.token = token
+        self.fileExtension = fileExtension
         self.timeoutHandler = timeoutHandler
     }
 
@@ -121,7 +124,7 @@ private final class VLCProxyServer: @unchecked Sendable {
         switch state {
         case .ready:
             guard let port = listener?.port,
-                  let url = URL(string: "http://127.0.0.1:\(port.rawValue)/\(token)/video.mkv") else {
+                  let url = URL(string: "http://127.0.0.1:\(port.rawValue)/\(token)/video.\(fileExtension)") else {
                 complete(.failure(VLCProxyError.invalidRemoteResponse))
                 return
             }
@@ -171,7 +174,8 @@ private final class VLCProxyServer: @unchecked Sendable {
                 return
             }
             guard end.upperBound == client.requestData.endIndex,
-                  let request = try? VLCProxyRequestParser.parse(client.requestData, token: token) else {
+                  let request = try? VLCProxyRequestParser.parse(client.requestData, token: token,
+                                                                 fileExtension: fileExtension) else {
                 reject(client, status: 404)
                 return
             }
@@ -230,6 +234,8 @@ private final class PinnedVLCProxy: @unchecked Sendable {
     private let session: URLSession
     private let server: VLCProxyServer
     private let token: String
+    private let fileExtension: String
+    private let contentType: String
     private let onTransferRate: @Sendable (Double) -> Void
     private let transferLock = NSLock()
     private var transferBytes = 0.0
@@ -245,7 +251,7 @@ private final class PinnedVLCProxy: @unchecked Sendable {
     private var prefetchStopped = false
     private var stopped = false
 
-    init(originURL: URL, payload: PairingPayload,
+    init(originURL: URL, fileExtension: String, payload: PairingPayload,
          onError: @escaping @Sendable (Error) -> Void,
          onTransferRate: @escaping @Sendable (Double) -> Void) throws {
         self.originURL = originURL
@@ -253,7 +259,11 @@ private final class PinnedVLCProxy: @unchecked Sendable {
         self.onError = onError
         self.onTransferRate = onTransferRate
         token = try PairingSecrets.randomHex(bytes: 32)
-        server = VLCProxyServer(token: token) { onError(URLError(.timedOut)) }
+        self.fileExtension = VideoCatalog.videoExtensions.contains(fileExtension.lowercased())
+            ? fileExtension.lowercased() : "mkv"
+        contentType = UTType(filenameExtension: self.fileExtension)?.preferredMIMEType
+            ?? (self.fileExtension == "mkv" ? "video/x-matroska" : "application/octet-stream")
+        server = VLCProxyServer(token: token, fileExtension: self.fileExtension) { onError(URLError(.timedOut)) }
         delegate = PinnedSessionDelegate(pin: payload.certificateSHA256, origin: originURL,
                                          pinsPublicKey: payload.version == 2)
         let config = URLSessionConfiguration.ephemeral
@@ -506,7 +516,8 @@ private final class PinnedVLCProxy: @unchecked Sendable {
 
     private func response(_ status: Int, length: Int64, range: String?, _ connection: NWConnection) async throws {
         let reason = status == 200 ? "OK" : status == 206 ? "Partial Content" : status == 416 ? "Range Not Satisfiable" : "Bad Gateway"
-        var header = "HTTP/1.1 \(status) \(reason)\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: \(length)\r\nConnection: close\r\n"
+        var header = "HTTP/1.1 \(status) \(reason)\r\nAccept-Ranges: bytes\r\n" +
+            "Content-Type: \(contentType)\r\nContent-Length: \(length)\r\nConnection: close\r\n"
         if let range { header += "Content-Range: \(range)\r\n" }
         header += "\r\n"
         try await send(Data(header.utf8), connection)
@@ -626,19 +637,20 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     private let localURL: URL?
     private let onError: @Sendable (Error) -> Void
     private let logger = Logger(subsystem: "app.nearview.ios", category: "vlc-playback")
-    private let drawable = UIView()
     private weak var inlineContainer: UIView?
     private weak var fullscreenContainer: UIView?
     private var timer: Timer?
+    private var playbackRequested = false
     private var didReportError = false
     private var didSelectVideoTrack = false
     private var didLogVideoOutput = false
 
-    init(originURL: URL, payload: PairingPayload,
+    init(originURL: URL, filename: String, payload: PairingPayload,
          onError: @escaping @Sendable (Error) -> Void,
          onTransferRate: @escaping @Sendable (Double) -> Void) throws {
-        proxy = try PinnedVLCProxy(originURL: originURL, payload: payload,
-                                   onError: onError, onTransferRate: onTransferRate)
+        proxy = try PinnedVLCProxy(originURL: originURL,
+                                   fileExtension: (filename as NSString).pathExtension,
+                                   payload: payload, onError: onError, onTransferRate: onTransferRate)
         localURL = nil
         self.onError = onError
         super.init()
@@ -655,8 +667,6 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     }
 
     private func configurePlayer() {
-        drawable.backgroundColor = .black
-        player.drawable = drawable
         player.delegate = self
     }
 
@@ -677,11 +687,12 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 media.addOption(":http-continuous")
             }
             player.media = media
-            player.play()
-            status = "正在加载 MKV…"
+            playbackRequested = true
+            status = "正在加载视频…"
             timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.refreshState() }
             }
+            updateDrawableMount()
         } catch {
             stop()
             throw error
@@ -714,14 +725,14 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
     private func updateDrawableMount() {
         guard let container = fullscreenContainer ?? inlineContainer else {
-            drawable.removeFromSuperview()
+            player.drawable = nil
             return
         }
-        if drawable.superview !== container {
-            container.addSubview(drawable)
-        }
-        drawable.frame = container.bounds
-        drawable.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        guard !container.bounds.isEmpty else { return }
+        if (player.drawable as? UIView) !== container { player.drawable = container }
+        guard playbackRequested else { return }
+        playbackRequested = false
+        player.play()
     }
 
     func togglePlayback() {
@@ -742,9 +753,9 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         timer = nil
         player.delegate = nil
         proxy?.stop()
+        playbackRequested = false
         player.stop()
         player.drawable = nil
-        drawable.removeFromSuperview()
         inlineContainer = nil
         fullscreenContainer = nil
         isPlaying = false
@@ -770,7 +781,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             player.currentVideoTrackIndex = track
         }
         switch player.state {
-        case .opening, .buffering: status = "正在缓冲 MKV…"
+        case .opening, .buffering: status = "正在缓冲视频…"
         case .playing:
             if !didLogVideoOutput {
                 didLogVideoOutput = true
@@ -781,7 +792,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 let dimensions = "\(Int(size.width))x\(Int(size.height))"
                 logger.info("VLC video: tracks=\(tracks), selected=\(selected), output=\(output), size=\(dimensions)")
             }
-            status = "正在播放 MKV"
+            status = "正在播放视频"
         case .paused: status = "已暂停"
         case .ended: status = "播放完成"
         case .error:
@@ -789,10 +800,20 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             if !didReportError {
                 didReportError = true
                 onError(NSError(domain: "MobileVLCKit", code: Int(player.state.rawValue),
-                                userInfo: [NSLocalizedDescriptionKey: "VLC 无法解码此 MKV 的视频或音频流。请检查编码是否受 VLC 支持以及文件是否完整。"]))
+                                userInfo: [NSLocalizedDescriptionKey: "VLC 无法解码此视频的音视频流。请检查编码是否受 VLC 支持以及文件是否完整。"]))
             }
         default: break
         }
+    }
+}
+
+@MainActor
+private final class VLCVideoContainer: UIView {
+    weak var playback: PinnedVLCPlayback?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        playback?.setInlineContainer(self)
     }
 }
 
@@ -803,8 +824,9 @@ struct VLCVideoSurface: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(playback) }
 
     func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+        let view = VLCVideoContainer()
         view.backgroundColor = .black
+        view.playback = playback
         playback.setInlineContainer(view)
         return view
     }
@@ -914,6 +936,11 @@ private final class VLCFullscreenViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        attach()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
         attach()
     }
 
