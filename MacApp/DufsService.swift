@@ -6,6 +6,8 @@ import OSLog
 private struct NearviewLogger: Sendable {
     private static let fileQueue = DispatchQueue(label: "app.nearview.mac.file-logger")
     private static let systemLogger = Logger(subsystem: "app.nearview.mac", category: "nearview")
+    private static let maximumTextLogBytes: UInt64 = 10 * 1_024 * 1_024
+    private static let textLogRetention: TimeInterval = 30 * 24 * 60 * 60
 
     let category: String
 
@@ -43,23 +45,39 @@ private struct NearviewLogger: Sendable {
                 try manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
                 try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+                pruneOldLogs(in: directory, before: now.addingTimeInterval(-textLogRetention), keeping: file)
                 if !manager.fileExists(atPath: file.path) {
                     guard manager.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
                         throw CocoaError(.fileWriteUnknown)
                     }
                 }
+                let attributes = try manager.attributesOfItem(atPath: file.path)
+                let currentSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+                guard currentSize < maximumTextLogBytes else { return }
                 try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
                 let handle = try FileHandle(forWritingTo: file)
                 defer { try? handle.close() }
                 try handle.seekToEnd()
                 let oneLine = message.replacingOccurrences(of: "\r", with: "\\r")
                     .replacingOccurrences(of: "\n", with: "\\n")
-                try handle.write(contentsOf: Data("\(timestamp) [\(level)] [\(category)] \(oneLine)\n".utf8))
+                let bytes = Data("\(timestamp) [\(level)] [\(category)] \(oneLine)\n".utf8)
+                let remaining = Int(min(UInt64(bytes.count), maximumTextLogBytes - currentSize))
+                try handle.write(contentsOf: Data(bytes.prefix(remaining)))
             } catch {
                 systemLogger.error("Text log write failed: \(error.localizedDescription, privacy: .public)")
                 let failure = "Nearview could not write its text log: \(error.localizedDescription)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(failure.utf8))
             }
+        }
+    }
+
+    private static func pruneOldLogs(in directory: URL, before cutoff: Date, keeping current: URL) {
+        let manager = FileManager.default
+        guard let files = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        for file in files where file.pathExtension == "txt" && file != current {
+            guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey]),
+                  let date = values.contentModificationDate, date < cutoff else { continue }
+            try? manager.removeItem(at: file)
         }
     }
 

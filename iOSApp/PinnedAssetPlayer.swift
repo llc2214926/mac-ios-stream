@@ -3,20 +3,6 @@ import Foundation
 import OSLog
 import UniformTypeIdentifiers
 
-private enum AssetTransferRetry {
-    static let maximumAttempts = 5
-
-    static func shouldRetry(_ error: Error, attempt: Int) -> Bool {
-        guard attempt <= maximumAttempts else { return false }
-        let value = error as NSError
-        return value.domain == NSURLErrorDomain && [-1001, -1004, -1005, -1009].contains(value.code)
-    }
-
-    static func delay(for attempt: Int) -> TimeInterval {
-        min(0.5 * pow(2, Double(max(0, attempt - 1))), 8)
-    }
-}
-
 @MainActor
 enum PlaybackDiagnostics {
     private static let logger = Logger(subsystem: "app.nearview.ios", category: "playback")
@@ -487,14 +473,14 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
 
     private func retry(_ key: ObjectIdentifier, state: RequestState, kind: TaskKind, error: Error) -> Bool {
         let attempt = state.retryCount + 1
-        guard AssetTransferRetry.shouldRetry(error, attempt: attempt) else { return false }
+        guard PinnedTransferRetry.shouldRetry(error, attempt: attempt) else { return false }
         state.retryCount = attempt
         if kind == .range {
             state.lower = state.nextOffset
             state.upper = state.requestedUpper
             state.received = 0
         }
-        queue.asyncAfter(deadline: .now() + AssetTransferRetry.delay(for: attempt)) { [weak self] in
+        queue.asyncAfter(deadline: .now() + PinnedTransferRetry.delay(for: attempt)) { [weak self] in
             guard let self, !isInvalidated, requests[key] === state else { return }
             start(kind, state: state)
         }

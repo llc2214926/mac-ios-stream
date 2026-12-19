@@ -108,6 +108,7 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
     private var file: FileHandle?
     private var continuation: CheckedContinuation<Int64, Error>?
     private var expectedLength: Int64?
+    private var sourceValidator: String?
     private var requestedOffset: Int64 = 0
     private var written: Int64 = 0
     private var retries = 0
@@ -169,6 +170,20 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
             return
         }
         let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+        let responseValidator = Self.validator(http)
+        if expectedLength == nil {
+            sourceValidator = responseValidator
+        } else if let sourceValidator {
+            guard responseValidator == sourceValidator else {
+                completionHandler(.cancel)
+                finish(.failure(PinnedDownloadError.invalidResponse))
+                return
+            }
+        } else if requestedOffset > 0 {
+            completionHandler(.cancel)
+            finish(.failure(PinnedDownloadError.invalidResponse))
+            return
+        }
         guard let range = Self.parseRange(http.value(forHTTPHeaderField: "Content-Range")),
               range.lower == requestedOffset, range.total > 0, range.upper == range.total - 1,
               http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == range.upper - range.lower + 1,
@@ -226,12 +241,17 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("bytes=\(requestedOffset)-", forHTTPHeaderField: "Range")
+        if let sourceValidator { request.setValue(sourceValidator, forHTTPHeaderField: "If-Range") }
         let task = session.dataTask(with: request)
         self.task = task
         task.resume()
     }
 
     private func retryOrFinish(_ error: Error) {
+        guard written == 0 || sourceValidator != nil else {
+            finish(.failure(PinnedDownloadError.invalidResponse))
+            return
+        }
         let attempt = retries + 1
         guard PinnedTransferRetry.shouldRetry(error, attempt: attempt) else {
             finish(.failure(error))
@@ -263,6 +283,11 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
         self.continuation = nil
         session?.finishTasksAndInvalidate()
         continuation?.resume(with: result)
+    }
+
+    private static func validator(_ response: HTTPURLResponse) -> String? {
+        if let etag = response.value(forHTTPHeaderField: "ETag"), !etag.hasPrefix("W/") { return etag }
+        return response.value(forHTTPHeaderField: "Last-Modified")
     }
 
     private static func parseRange(_ value: String?) -> (lower: Int64, upper: Int64, total: Int64)? {

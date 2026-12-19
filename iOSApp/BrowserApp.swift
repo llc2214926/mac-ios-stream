@@ -29,6 +29,13 @@ private enum LocalVideoStore {
         return directory
     }
 
+    static func cleanupPartials() {
+        let directories = [FileManager.default.temporaryDirectory, try? directory()].compactMap { $0 }
+        let files = directories.flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
+        files.filter { $0.lastPathComponent.hasPrefix(".nearview-") && $0.pathExtension == "partial" }
+            .forEach { try? FileManager.default.removeItem(at: $0) }
+    }
+
     static func entries() throws -> [DirectoryEntry] {
         try FileManager.default.contentsOfDirectory(at: directory(),
                                                     includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
@@ -101,6 +108,7 @@ private final class BrowserModel: ObservableObject {
     private var playerStallTask: Task<Void, Never>?
     private var diagnosedPlayerItem: ObjectIdentifier?
     private var directoryTask: Task<Void, Never>?
+    private var directoryRequestID = UUID()
     private var heartbeatTask: Task<Void, Never>?
     private var playbackID = UUID()
     private var connectionID = UUID()
@@ -116,6 +124,7 @@ private final class BrowserModel: ObservableObject {
     func restore() {
         guard !didRestore else { return }
         didRestore = true
+        LocalVideoStore.cleanupPartials()
         do {
             guard let data = try PairingKeychain.load(Self.profileAccount) else { return }
             let saved = try JSONDecoder().decode(PairingPayload.self, from: data)
@@ -301,6 +310,8 @@ private final class BrowserModel: ObservableObject {
         directoryTask?.cancel()
         let path = breadcrumbs
         let id = connectionID
+        let requestID = UUID()
+        directoryRequestID = requestID
         entries = []
         guard let candidate = payload else {
             isLoading = false
@@ -312,12 +323,16 @@ private final class BrowserModel: ObservableObject {
         status = "正在读取目录…"
         errorMessage = nil
         directoryTask = Task {
-            defer { if !Task.isCancelled, connectionID == id { isLoading = false } }
+            defer {
+                if !Task.isCancelled, connectionID == id, directoryRequestID == requestID, !showingLocalVideos {
+                    isLoading = false
+                }
+            }
             do {
                 let (data, endpoint) = try await read(candidate, url: { VideoCatalog.url(payload: $0, components: path) }, maximumBytes: VideoCatalog.maximumBytes + 28)
                 let listing = try candidate.version == 2 ? VideoCatalog.decode(data, components: path) : VideoCatalog.decrypt(data, payload: candidate, components: path)
                 try Task.checkCancellation()
-                guard connectionID == id else { return }
+                guard connectionID == id, directoryRequestID == requestID, !showingLocalVideos else { return }
                 try rememberEndpoint(endpoint, replacing: candidate)
                 entries = listing.entries.sorted { lhs, rhs in
                     if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
@@ -325,7 +340,7 @@ private final class BrowserModel: ObservableObject {
                 }
                 status = "已连接"
             } catch {
-                guard !Task.isCancelled, connectionID == id else { return }
+                guard !Task.isCancelled, connectionID == id, directoryRequestID == requestID, !showingLocalVideos else { return }
                 if case BrowserError.http(401) = error { reject(candidate) }
                 else {
                     status = "读取目录失败"
@@ -396,6 +411,8 @@ private final class BrowserModel: ObservableObject {
 extension BrowserModel {
     func showVideos(local: Bool) {
         guard showingLocalVideos != local else { return }
+        directoryRequestID = UUID()
+        directoryTask?.cancel()
         closePlayer()
         showingLocalVideos = local
         breadcrumbs = []
@@ -631,7 +648,7 @@ private extension BrowserModel {
 
     func download(_ candidate: PairingPayload, from url: URL, named name: String,
                   progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL {
-        let temporaryURL = try LocalVideoStore.directory()
+        let temporaryURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(".nearview-\(UUID().uuidString).partial")
         defer { try? FileManager.default.removeItem(at: temporaryURL) }
         let total = try await downloadPinnedRange(originURL: url, username: candidate.username,
