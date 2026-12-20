@@ -1,6 +1,3 @@
-import AVFoundation
-import AVKit
-import Combine
 import Foundation
 import OSLog
 import SwiftUI
@@ -65,13 +62,36 @@ private enum LocalVideoStore {
     }
 }
 
+private final class DownloadJob {
+    let id: UUID
+    let name: String
+    let candidate: PairingPayload
+    let url: URL
+    let pathComponents: [String]
+    let temporaryURL: URL
+    let downloader: PinnedRangeDownload
+    var paused = false
+    var cancelled = false
+    var task: Task<Void, Never>?
+
+    init(id: UUID, name: String, candidate: PairingPayload, url: URL, pathComponents: [String],
+         temporaryURL: URL, downloader: PinnedRangeDownload) {
+        self.id = id
+        self.name = name
+        self.candidate = candidate
+        self.url = url
+        self.pathComponents = pathComponents
+        self.temporaryURL = temporaryURL
+        self.downloader = downloader
+    }
+}
+
 @MainActor
 private final class BrowserModel: ObservableObject {
     @Published var payloadText = ""
     @Published private(set) var entries: [DirectoryEntry] = []
     @Published private(set) var breadcrumbs: [String] = []
     @Published private(set) var selectedFile: String?
-    @Published private(set) var player: AVPlayer?
     @Published private(set) var vlcPlayback: PinnedVLCPlayback?
     @Published private(set) var transferRate = 0.0
     @Published private(set) var rootName = "近映"
@@ -90,12 +110,10 @@ private final class BrowserModel: ObservableObject {
         guard let total = downloadBytesExpected, total > 0 else { return 0 }
         return min(1, Double(downloadBytesWritten) / Double(total))
     }
+    var activeDownloadName: String? { activeDownload?.name }
+    var activeDownloadPaused: Bool { activeDownload?.paused ?? false }
+    private var activeDownload: DownloadJob?
     private var payload: PairingPayload?
-    private var pinnedPlayer: PinnedAssetPlayer?
-    private var playerStatus: AnyCancellable?
-    private var playerTimeControlStatus: AnyCancellable?
-    private var playerStallTask: Task<Void, Never>?
-    private var diagnosedPlayerItem: ObjectIdentifier?
     private var directoryTask: Task<Void, Never>?
     private var directoryRequestID = UUID()
     private var heartbeatTask: Task<Void, Never>?
@@ -104,12 +122,14 @@ private final class BrowserModel: ObservableObject {
     private var didRestore = false
     private var directoryNeedsRetry = false
     private static let profileAccount = "ios-pairing-v2"
-    private static func usesVLC(for filename: String) -> Bool {
-        !["mp4", "m4v", "mov"].contains((filename as NSString).pathExtension.lowercased())
-    }
     private let logger = Logger(subsystem: "app.nearview.ios", category: "browser")
 
-    deinit { directoryTask?.cancel(); heartbeatTask?.cancel() }
+    deinit {
+        directoryTask?.cancel()
+        heartbeatTask?.cancel()
+        activeDownload?.cancelled = true
+        activeDownload?.downloader.cancel()
+    }
     func restore() {
         guard !didRestore else { return }
         didRestore = true
@@ -229,11 +249,7 @@ private final class BrowserModel: ObservableObject {
             loadDirectory()
         } else {
             selectedFile = entry.name
-            if Self.usesVLC(for: entry.name) {
-                openVLCPlayer()
-            } else {
-                openPlayer()
-            }
+            openVLCPlayer()
         }
     }
 
@@ -252,48 +268,10 @@ private final class BrowserModel: ObservableObject {
     private func closePlayer() {
         if selectedFile != nil { logger.notice("Closing selected player") }
         playbackID = UUID()
-        diagnosedPlayerItem = nil
-        playerStatus = nil
-        playerTimeControlStatus = nil
-        playerStallTask?.cancel()
-        playerStallTask = nil
-        pinnedPlayer?.stop()
-        pinnedPlayer = nil
         vlcPlayback?.stop()
         vlcPlayback = nil
-        player = nil
         transferRate = 0
         selectedFile = nil
-    }
-
-    private func openPlayer() {
-        guard let payload, let file = selectedFile else { return }
-        if Self.usesVLC(for: file) { openVLCPlayer(); return }
-        let id = UUID()
-        playbackID = id
-        transferRate = 0
-        playerStatus = nil
-        playerTimeControlStatus = nil
-        playerStallTask?.cancel()
-        playerStallTask = nil
-        logger.info("Preparing AVPlayer item")
-        let pinned = PinnedAssetPlayer(payload, pathSegments: breadcrumbs + [file]) { [weak self] rate in
-            Task { @MainActor [weak self] in
-                guard let self, self.playbackID == id else { return }
-                self.transferRate = rate
-            }
-        }
-        pinnedPlayer = pinned
-        player = pinned.player
-        status = "正在加载视频…"
-        guard let item = player?.currentItem else {
-            logger.error("AVPlayer setup failed: no current item")
-            status = "播放失败"
-            errorMessage = "无法建立安全的播放连接。"
-            return
-        }
-        let onHEVCFallback: @MainActor () -> Void = { [weak self] in self?.openVLCPlayer() }
-        observePlayer(item, playbackID: id, onHEVCFallback: onHEVCFallback)
     }
 
     private func loadDirectory() {
@@ -420,30 +398,88 @@ extension BrowserModel {
     }
 
     func downloadSelected() {
-        guard !showingLocalVideos, !isDownloading, let candidate = payload,
+        guard !showingLocalVideos, activeDownload == nil, let candidate = payload,
               let file = selectedFile, let url = candidate.url(pathComponents: breadcrumbs + [file]) else { return }
+        let pathComponents = breadcrumbs + [file]
+        closePlayer()
+        let id = UUID()
+        let temporaryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(".nearview-\(id.uuidString).partial")
+        let downloader = PinnedRangeDownload(originURL: url, username: candidate.username,
+                                              credential: candidate.credential, pin: candidate.certificateSHA256,
+                                              pinsPublicKey: candidate.version == 2, fileURL: temporaryURL) { [weak self] written, total in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeDownload?.id == id else { return }
+                self.downloadBytesWritten = written
+                self.downloadBytesExpected = total
+            }
+        }
+        let job = DownloadJob(id: id, name: file, candidate: candidate, url: url,
+                              pathComponents: pathComponents, temporaryURL: temporaryURL, downloader: downloader)
+        activeDownload = job
         isDownloading = true
         downloadBytesWritten = 0
         downloadBytesExpected = nil
         downloadMessage = "正在下载到本地…"
-        Task {
-            defer { isDownloading = false }
+        job.task = Task { [weak self, weak job] in
             do {
-                let destination = try await download(candidate, from: url, named: file) { [weak self] written, total in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.downloadBytesWritten = written
-                        self.downloadBytesExpected = total
-                    }
+                let total = try await downloader.run()
+                guard let self, let job, self.activeDownload?.id == job.id, !job.cancelled else {
+                    throw CancellationError()
                 }
-                downloadBytesWritten = downloadBytesExpected ?? downloadBytesWritten
-                downloadMessage = "已保存到本地视频：\(destination.lastPathComponent)"
-                if showingLocalVideos { loadLocalVideos() }
+                let attributes = try FileManager.default.attributesOfItem(atPath: job.temporaryURL.path)
+                guard (attributes[.size] as? NSNumber)?.int64Value == total, total > 0 else {
+                    throw LocalVideoError.unavailable
+                }
+                let destination = try LocalVideoStore.destination(for: job.name)
+                try FileManager.default.moveItem(at: job.temporaryURL, to: destination)
+                self.downloadBytesWritten = total
+                self.downloadBytesExpected = total
+                self.activeDownload = nil
+                self.isDownloading = false
+                self.downloadMessage = "已保存到本地视频：\(destination.lastPathComponent)"
+                if self.showingLocalVideos { self.loadLocalVideos() }
             } catch {
-                if case PinnedDownloadError.httpStatus(401) = error { reject(candidate) }
-                downloadMessage = BrowserDiagnostics.failureMessage(error)
+                guard let self, let job, self.activeDownload?.id == job.id else { return }
+                self.activeDownload = nil
+                self.isDownloading = false
+                if !job.cancelled { self.downloadMessage = BrowserDiagnostics.failureMessage(error) }
+                if case PinnedDownloadError.httpStatus(401) = error { self.reject(job.candidate) }
             }
         }
+    }
+
+    func pauseDownload() {
+        guard let job = activeDownload, !job.paused else { return }
+        job.paused = true
+        job.downloader.pause()
+        downloadMessage = "下载已暂停"
+    }
+
+    func resumeDownload() {
+        guard let job = activeDownload, job.paused else { return }
+        job.paused = false
+        job.downloader.resume()
+        downloadMessage = "正在下载到本地…"
+    }
+
+    func cancelDownload() {
+        guard let job = activeDownload else { return }
+        job.cancelled = true
+        job.downloader.cancel()
+        downloadMessage = "正在取消下载…"
+    }
+
+    func continueCachingPlayback() {
+        guard let job = activeDownload else { return }
+        pauseDownload()
+        closePlayer()
+        showingLocalVideos = false
+        breadcrumbs = Array(job.pathComponents.dropLast())
+        selectedFile = job.name
+        errorMessage = nil
+        loadDirectory()
+        openVLCPlayer(job.url, candidate: job.candidate)
     }
 
     func deleteLocal(_ entry: DirectoryEntry) {
@@ -477,15 +513,8 @@ private extension BrowserModel {
         let id = UUID()
         playbackID = id
         transferRate = 0
-        playerStatus = nil
-        playerTimeControlStatus = nil
-        playerStallTask?.cancel()
-        playerStallTask = nil
-        pinnedPlayer?.stop()
-        pinnedPlayer = nil
         vlcPlayback?.stop()
         vlcPlayback = nil
-        player = nil
         let onError: @Sendable (Error) -> Void = { [weak self] error in
             Task { @MainActor [weak self] in
                 guard let self, self.playbackID == id else { return }
@@ -558,112 +587,9 @@ private extension BrowserModel {
         errorMessage = nil
         downloadMessage = nil
         selectedFile = entry.name
-        if Self.usesVLC(for: entry.name) {
-            openVLCPlayer(url, candidate: nil)
-        } else {
-            openLocalPlayer(url)
-        }
+        openVLCPlayer(url, candidate: nil)
     }
 
-    func openLocalPlayer(_ url: URL) {
-        player = AVPlayer(url: url)
-        status = "正在加载视频…"
-        guard let item = player?.currentItem else {
-            status = "播放失败"
-            errorMessage = "无法打开本地视频。"
-            return
-        }
-        let onHEVCFallback: @MainActor () -> Void = { [weak self] in self?.openVLCPlayer(url, candidate: nil) }
-        observePlayer(item, playbackID: playbackID, onHEVCFallback: onHEVCFallback)
-    }
-
-    func observePlayer(_ item: AVPlayerItem, playbackID id: UUID, onHEVCFallback: @escaping @MainActor () -> Void) {
-        playerStatus = item.publisher(for: \.status)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self, weak item] value in
-                guard let self, let item, self.playbackID == id, self.player?.currentItem === item else { return }
-                switch value {
-                case .readyToPlay:
-                    self.logger.info("AVPlayer is ready to play")
-                    guard self.diagnosedPlayerItem != ObjectIdentifier(item) else { break }
-                    self.diagnosedPlayerItem = ObjectIdentifier(item)
-                    self.status = "正在检查视频格式…"
-                    Task { @MainActor [weak self, weak item] in
-                        guard let self, let item, self.playbackID == id, self.player?.currentItem === item else { return }
-                        if await PlaybackDiagnostics.inspectVideoTracks(item) {
-                            guard self.playbackID == id, self.player?.currentItem === item else { return }
-                            self.logger.notice("HEVC Main 10 asset detected; switching to VLC")
-                            onHEVCFallback()
-                        } else {
-                            guard self.playbackID == id, self.player?.currentItem === item else { return }
-                            self.status = "正在播放视频"
-                            self.player?.play()
-                        }
-                    }
-                case .failed:
-                    self.playerStallTask?.cancel()
-                    self.playerStallTask = nil
-                    self.status = "播放失败"
-                    if let error = item.error {
-                        self.errorMessage = BrowserDiagnostics.failureMessage(error)
-                        self.logFailure(error, operation: "playback")
-                    } else {
-                        self.logger.error("AVPlayer item failed without an NSError")
-                        self.errorMessage = "播放器报告失败，但没有提供系统错误详情。请检查视频文件并重试。"
-                    }
-                    self.pinnedPlayer?.stop()
-                default:
-                    self.status = "正在加载视频…"
-                }
-            }
-        playerTimeControlStatus = player?.publisher(for: \.timeControlStatus)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self, weak item] value in
-                guard let self, let item, self.playbackID == id, self.player?.currentItem === item else { return }
-                switch value {
-                case .waitingToPlayAtSpecifiedRate:
-                    self.status = "正在缓冲视频…"
-                    self.logger.notice("AVPlayer waiting to play; reason=\(self.player?.reasonForWaitingToPlay?.rawValue ?? "unknown", privacy: .public)")
-                    guard self.playerStallTask == nil else { break }
-                    self.playerStallTask = Task { @MainActor [weak self, weak item] in
-                        do { try await Task.sleep(for: .seconds(10)) } catch { return }
-                        guard let self, let item, self.playbackID == id,
-                              self.player?.currentItem === item,
-                              self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
-                        self.logger.error("AVPlayer stalled for 10 seconds; retrying this item with VLC")
-                        onHEVCFallback()
-                    }
-                case .playing:
-                    self.playerStallTask?.cancel()
-                    self.playerStallTask = nil
-                    self.status = "正在播放视频"
-                case .paused:
-                    self.playerStallTask?.cancel()
-                    self.playerStallTask = nil
-                @unknown default: break
-                }
-            }
-    }
-
-    func download(_ candidate: PairingPayload, from url: URL, named name: String,
-                  progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> URL {
-        let temporaryURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(".nearview-\(UUID().uuidString).partial")
-        defer { try? FileManager.default.removeItem(at: temporaryURL) }
-        let total = try await downloadPinnedRange(originURL: url, username: candidate.username,
-                                                  credential: candidate.credential,
-                                                  pin: candidate.certificateSHA256,
-                                                  pinsPublicKey: candidate.version == 2,
-                                                  fileURL: temporaryURL, onProgress: progress)
-        try Task.checkCancellation()
-        let attributes = try FileManager.default.attributesOfItem(atPath: temporaryURL.path)
-        guard (attributes[.size] as? NSNumber)?.int64Value == total, total > 0 else {
-            throw LocalVideoError.unavailable
-        }
-        let destination = try LocalVideoStore.destination(for: name)
-        try FileManager.default.moveItem(at: temporaryURL, to: destination)
-        return destination
-    }
 }
 extension BrowserModel {
     func retry() {
@@ -674,11 +600,7 @@ extension BrowserModel {
                 let url = try LocalVideoStore.fileURL(named: file)
                 closePlayer()
                 selectedFile = file
-                if Self.usesVLC(for: file) {
-                    openVLCPlayer(url, candidate: nil)
-                } else {
-                    openLocalPlayer(url)
-                }
+                openVLCPlayer(url, candidate: nil)
             } catch { errorMessage = BrowserDiagnostics.failureMessage(error) }
             return
         }
@@ -688,7 +610,7 @@ extension BrowserModel {
             do {
                 if candidate.version == 2 { try await refreshStatus(candidate, id: id) }
                 guard connectionID == id, selectedFile == file else { return }
-                openPlayer()
+                openVLCPlayer()
             } catch {
                 guard connectionID == id else { return }
                 if case BrowserError.http(401) = error { reject(candidate) }
@@ -776,7 +698,7 @@ private struct BrowserView: View {
                         Button("全屏横屏", systemImage: "arrow.up.left.and.arrow.down.right") {
                             showFullscreen = true
                         }
-                        .disabled(model.vlcPlayback.map { !$0.canControl } ?? (model.player?.currentItem?.status != .readyToPlay))
+                        .disabled(!(model.vlcPlayback?.canControl ?? false))
                         if !model.showingLocalVideos {
                             Button("下载到本地", systemImage: "arrow.down.to.line") { model.downloadSelected() }
                                 .disabled(model.isDownloading)
@@ -789,15 +711,11 @@ private struct BrowserView: View {
                     if model.isDownloading { ProgressView("正在下载到本地… \(Int(model.downloadFraction * 100))%", value: model.downloadFraction).padding(.horizontal) }
                     if let playback = model.vlcPlayback {
                         VLCVideoSurface(playback: playback).frame(height: 240)
-                    } else {
-                        VideoPlayer(player: model.player).frame(height: 240)
+                        VLCPlaybackControls(playback: playback).padding(.horizontal)
                     }
                     Text("接收速率 \(Int64(model.transferRate).formatted(.byteCount(style: .file, spellsOutZero: false)))/s")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .trailing).padding(.horizontal)
-                    if let playback = model.vlcPlayback {
-                        VLCPlaybackControls(playback: playback).padding(.horizontal)
-                    }
                     Button("返回目录") { model.go(to: model.breadcrumbs.count) }.padding(.horizontal)
                 }
                 ScrollView(.horizontal) {
@@ -814,6 +732,26 @@ private struct BrowserView: View {
                     .padding(.horizontal)
                 }
                 List {
+                    if model.showingLocalVideos, let name = model.activeDownloadName {
+                        Section("正在下载") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(name, systemImage: "arrow.down.circle")
+                                    .lineLimit(2)
+                                ProgressView(value: model.downloadFraction)
+                                Text("\(Int(model.downloadFraction * 100))% · \(model.downloadMessage ?? "正在下载到本地…")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                HStack {
+                                    Button(model.activeDownloadPaused ? "继续下载" : "暂停下载") {
+                                        if model.activeDownloadPaused { model.resumeDownload() }
+                                        else { model.pauseDownload() }
+                                    }
+                                    Button("继续缓存播放") { model.continueCachingPlayback() }
+                                    Button("取消下载", role: .destructive) { model.cancelDownload() }
+                                }
+                                .font(.caption)
+                            }
+                        }
+                    }
                     ForEach(model.entries) { entry in
                         Button { model.open(entry) } label: {
                             HStack(spacing: 12) {
@@ -839,7 +777,7 @@ private struct BrowserView: View {
                 .listStyle(.plain)
                 .overlay {
                     if model.isLoading { ProgressView() }
-                    else if model.entries.isEmpty && model.errorMessage == nil {
+                    else if model.entries.isEmpty && model.errorMessage == nil && model.activeDownloadName == nil {
                         ContentUnavailableView(model.showingLocalVideos ? "暂无本地视频" : "暂无视频",
                                                systemImage: "play.rectangle")
                     }
@@ -861,12 +799,6 @@ private struct BrowserView: View {
             .fullScreenCover(isPresented: $showFullscreen) {
                 if let playback = model.vlcPlayback {
                     VLCFullscreenPlayback(playback: playback) { showFullscreen = false }
-                } else if let player = model.player {
-                    ZStack(alignment: .topLeading) {
-                        FullscreenVideoPlayer(player: player).ignoresSafeArea()
-                        fullscreenCloseButton
-                    }
-                    .background(.black)
                 }
             }
         }
@@ -946,53 +878,6 @@ private struct BrowserView: View {
                 .navigationTitle("扫描二维码")
                 .navigationBarTitleDisplayMode(.inline)
             }
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { showPairing = false } }
-            }
         }
-    }
-}
-
-@MainActor
-private struct FullscreenVideoPlayer: UIViewControllerRepresentable {
-    let player: AVPlayer
-
-    func makeUIViewController(context: Context) -> LandscapePlayerViewController {
-        let controller = LandscapePlayerViewController()
-        controller.player = player
-        return controller
-    }
-
-    func updateUIViewController(_ controller: LandscapePlayerViewController, context: Context) {
-        controller.player = player
-    }
-
-    static func dismantleUIViewController(_ controller: LandscapePlayerViewController, coordinator: ()) {
-        controller.player = nil
-    }
-}
-
-private final class LandscapePlayerViewController: AVPlayerViewController {
-    private weak var playbackScene: UIWindowScene?
-    private var previousOrientation: UIInterfaceOrientationMask = .portrait
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        guard playbackScene == nil, let scene = view.window?.windowScene else { return }
-        playbackScene = scene
-        switch scene.interfaceOrientation {
-        case .landscapeLeft: previousOrientation = .landscapeLeft
-        case .landscapeRight: previousOrientation = .landscapeRight
-        case .portraitUpsideDown: previousOrientation = .portraitUpsideDown
-        default: previousOrientation = .portrait
-        }
-        setNeedsUpdateOfSupportedInterfaceOrientations()
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape))
-    }
-
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
-        playbackScene?.requestGeometryUpdate(.iOS(interfaceOrientations: previousOrientation))
-        playbackScene = nil
     }
 }

@@ -243,6 +243,7 @@ private final class PinnedVLCProxy: @unchecked Sendable {
     private var lastSample = ProcessInfo.processInfo.systemUptime
     private let lengthLock = NSLock()
     private var length: Int64?
+    private var sourceValidator: NearviewSourceVersion.Validator?
     private let clientQueue = DispatchQueue(label: "app.nearview.ios.vlc-clients")
     private let memoryBuffer = PlaybackMemoryBuffer()
     private let prefetchLock = NSLock()
@@ -417,12 +418,16 @@ private final class PinnedVLCProxy: @unchecked Sendable {
     private func prefetch(from lower: Int64, length: Int64) async {
         let (end, overflow) = lower.addingReportingOverflow(Int64(PlaybackMemoryBuffer.capacity) - 1)
         let upper = min(length - 1, overflow ? length - 1 : end)
+        let expectedValidator = cachedSourceValidator()
         var request = URLRequest(url: originURL)
         request.httpMethod = "GET"
         request.setValue(auth, forHTTPHeaderField: "Authorization")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("bytes=\(lower)-\(upper)", forHTTPHeaderField: "Range")
+        if let expectedValidator {
+            NearviewSourceVersion.apply(expectedValidator, to: &request)
+        }
         do {
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse, http.url == originURL else { return }
@@ -431,6 +436,7 @@ private final class PinnedVLCProxy: @unchecked Sendable {
             guard http.statusCode == 206,
                   http.value(forHTTPHeaderField: "Content-Range") == "bytes \(lower)-\(upper)/\(length)",
                   http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == expected,
+                  NearviewSourceVersion.validator(http) == expectedValidator,
                   encoding == nil || encoding == "identity" else { return }
             var buffer = Data()
             buffer.reserveCapacity(64 * 1_024)
@@ -469,23 +475,31 @@ private final class PinnedVLCProxy: @unchecked Sendable {
         guard let http = result as? HTTPURLResponse, http.url == originURL else {
             throw VLCProxyError.invalidRemoteResponse
         }
-        guard http.statusCode == 200 else { throw VLCProxyError.remoteStatus(http.statusCode) }
-        guard let value = http.value(forHTTPHeaderField: "Content-Length"),
+        guard http.statusCode == 200,
+              let validator = NearviewSourceVersion.validator(http),
+              let value = http.value(forHTTPHeaderField: "Content-Length"),
               let count = Int64(value), count > 0 else { throw VLCProxyError.missingFileLength }
-        saveLength(count)
+        saveSnapshot(length: count, validator: validator)
         return count
     }
 
-    private func saveLength(_ count: Int64) {
+    private func saveSnapshot(length: Int64, validator: NearviewSourceVersion.Validator) {
         lengthLock.lock()
         defer { lengthLock.unlock() }
-        length = count
+        self.length = length
+        sourceValidator = validator
     }
 
     private func cachedLength() -> Int64? {
         lengthLock.lock()
         defer { lengthLock.unlock() }
-        return length
+        return sourceValidator == nil ? nil : length
+    }
+
+    private func cachedSourceValidator() -> NearviewSourceVersion.Validator? {
+        lengthLock.lock()
+        defer { lengthLock.unlock() }
+        return sourceValidator
     }
 
     private func byteRange(_ header: String?, length: Int64) throws -> (lower: Int64, upper: Int64) {
@@ -557,12 +571,15 @@ private extension PinnedVLCProxy {
             try Task.checkCancellation()
             let lower = start + fetched
             let remaining = end - lower + 1
+            let expectedValidator = cachedSourceValidator()
             var request = URLRequest(url: originURL)
             request.httpMethod = "GET"
             request.setValue(auth, forHTTPHeaderField: "Authorization")
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             request.setValue("bytes=\(lower)-\(end)", forHTTPHeaderField: "Range")
-            request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+            if let expectedValidator {
+                NearviewSourceVersion.apply(expectedValidator, to: &request)
+            }
             do {
                 let (bytes, response) = try await session.bytes(for: request)
                 guard let http = response as? HTTPURLResponse, http.url == originURL else {
@@ -572,6 +589,7 @@ private extension PinnedVLCProxy {
                 guard http.statusCode == 206,
                       http.value(forHTTPHeaderField: "Content-Range") == "bytes \(lower)-\(end)/\(length)",
                       http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == remaining,
+                      NearviewSourceVersion.validator(http) == expectedValidator,
                       encoding == nil || encoding == "identity" else {
                     throw http.statusCode == 206 ? VLCProxyError.invalidRange : VLCProxyError.remoteStatus(http.statusCode)
                 }
@@ -605,6 +623,7 @@ private extension PinnedVLCProxy {
                 guard received == remaining else { throw URLError(.networkConnectionLost) }
                 retries = 0
             } catch {
+                guard fetched == 0 || expectedValidator != nil else { throw error }
                 if fetched > lastRetryOffset {
                     retries = 0
                     lastRetryOffset = fetched
@@ -651,6 +670,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     private var didRetryStalledStart = false
     private var bufferingSince: TimeInterval?
     private var lastLoggedState: Int?
+    private var mediaURL: URL?
 
     init(originURL: URL, filename: String, payload: PairingPayload,
          onError: @escaping @Sendable (Error) -> Void,
@@ -691,11 +711,8 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             try Task.checkCancellation()
             guard !didStop else { throw CancellationError() }
             let media = VLCMedia(url: url)
-            if proxy != nil {
-                media.addOption(":network-caching=500")
-                media.addOption(":http-continuous")
-            }
-            player.media = media
+            mediaURL = url
+            configureMedia(media, remote: proxy != nil)
             playbackRequested = true
             status = "正在加载视频…"
             self.logger.info("VLC media assigned remote=\(self.proxy != nil) extension=\(url.pathExtension, privacy: .public)")
@@ -707,6 +724,24 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             stop()
             throw error
         }
+    }
+
+    private func configureMedia(_ media: VLCMedia, remote: Bool) {
+        if remote {
+            media.addOption(":network-caching=500")
+            media.addOption(":http-continuous")
+        }
+        player.media = media
+    }
+
+    private func rebuildMedia() {
+        guard let mediaURL, !didStop else { return }
+        player.stop()
+        player.media = nil
+        configureMedia(VLCMedia(url: mediaURL), remote: proxy != nil)
+        didIssuePlay = true
+        bufferingSince = ProcessInfo.processInfo.systemUptime
+        player.play()
     }
 
     func setInlineContainer(_ view: UIView?) {
@@ -820,11 +855,11 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 if bufferingSince == nil { bufferingSince = ProcessInfo.processInfo.systemUptime }
                 let elapsed = ProcessInfo.processInfo.systemUptime - (bufferingSince ?? ProcessInfo.processInfo.systemUptime)
                 if elapsed >= 12, !didRetryStalledStart {
+                    logger.error("VLC buffering stalled for 12s; rebuilding media")
                     didRetryStalledStart = true
                     didIssuePlay = true
                     bufferingSince = ProcessInfo.processInfo.systemUptime
-                    logger.error("VLC buffering stalled for 12s; retrying play once")
-                    player.play()
+                    rebuildMedia()
                 } else if didRetryStalledStart && elapsed >= 12 {
                     reportPlaybackError(NSError(domain: "NearviewVLCPlayback", code: -1001,
                                                 userInfo: [NSLocalizedDescriptionKey: "VLC remained buffered after a retry. Check the media format and playback proxy connection."]))

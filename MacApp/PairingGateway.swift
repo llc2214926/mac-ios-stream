@@ -1,7 +1,6 @@
 import CryptoKit
 import Foundation
 import Network
-
 struct GatewayRequest {
     let method: String
     let target: String
@@ -76,6 +75,10 @@ final class PairingGateway: @unchecked Sendable {
         var lastActivity = Date()
         var parsed = false
         var closed = false
+        var sourceValidator: String?
+        var sourceTarget: String?
+        var responseHeader = Data()
+        var responseHeaderSent = false
         var remoteHost: String {
             guard case let .hostPort(host, _) = connection.endpoint else { return "unknown" }
             return String(describing: host)
@@ -87,6 +90,7 @@ final class PairingGateway: @unchecked Sendable {
     private let identity: ServerIdentity
     private let address: String
     private let rootName: String
+    private let rootURL: URL
     private let backendPort: UInt16
     private let backendAuth: String
     private let indexDirectory: URL
@@ -101,7 +105,7 @@ final class PairingGateway: @unchecked Sendable {
     private var lastNotification = Date.distantPast
     private var startContinuation: CheckedContinuation<Void, Error>?
 
-    init(registry: DeviceRegistry, identity: ServerIdentity, address: String, rootName: String,
+    init(registry: DeviceRegistry, identity: ServerIdentity, address: String, rootName: String, rootURL: URL,
          backendPort: UInt16, backendCredential: DeviceRegistry.Credential, indexDirectory: URL,
          indexPayload: PairingPayload, onChange: @escaping @Sendable () -> Void,
          onDiagnostic: @escaping @Sendable (String) -> Void,
@@ -110,6 +114,7 @@ final class PairingGateway: @unchecked Sendable {
         self.identity = identity
         self.address = address
         self.rootName = rootName
+        self.rootURL = rootURL
         self.backendPort = backendPort
         backendAuth = Data("\(backendCredential.username):\(backendCredential.password)".utf8).base64EncodedString()
         self.indexDirectory = indexDirectory
@@ -362,6 +367,13 @@ final class PairingGateway: @unchecked Sendable {
     private func proxy(_ request: GatewayRequest, client: Client) {
         let backend = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: backendPort)!, using: .tcp)
         client.backend = backend
+        client.sourceTarget = request.target
+        let currentValidator = NearviewSourceVersion.forFile(rootURL: rootURL, pathPrefix: registry.pathPrefix, target: request.target)
+        if let expected = request.headers[NearviewSourceVersion.header.lowercased()], expected != currentValidator {
+            reply(client, status: 409, body: Data("视频文件已变化，请重新播放。".utf8))
+            return
+        }
+        client.sourceValidator = currentValidator
         var header = "\(request.method) \(request.target) HTTP/1.1\r\nHost: 127.0.0.1:\(backendPort)\r\nAuthorization: Basic \(backendAuth)\r\nConnection: close\r\n"
         for name in ["range", "if-range", "if-none-match", "if-modified-since", "accept"] {
             if let value = request.headers[name] { header += "\(name): \(value)\r\n" }
@@ -390,8 +402,9 @@ final class PairingGateway: @unchecked Sendable {
         }
         backend.start(queue: queue)
     }
+}
 
-    // 每次发送完成后才读取下一块，使慢设备只占用固定大小的转发缓冲。
+private extension PairingGateway {
     private func pipe(_ client: Client) {
         client.backend?.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak client] data, _, complete, error in
             guard let self, let client, !client.closed else { return }
@@ -401,7 +414,32 @@ final class PairingGateway: @unchecked Sendable {
                 self.close(client)
                 return
             }
-            client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] sendError in
+            if let expected = client.sourceValidator, let target = client.sourceTarget,
+               NearviewSourceVersion.forFile(rootURL: self.rootURL, pathPrefix: self.registry.pathPrefix, target: target) != expected {
+                if client.responseHeaderSent { self.close(client) }
+                else { self.reply(client, status: 409, body: Data("视频文件已变化，请重新播放。".utf8)) }
+                return
+            }
+            let output: Data
+            if !client.responseHeaderSent {
+                client.responseHeader.append(data)
+                guard let marker = client.responseHeader.range(of: Data("\r\n\r\n".utf8)) else {
+                    self.pipe(client)
+                    return
+                }
+                var header = Data(client.responseHeader[..<marker.lowerBound])
+                if let validator = client.sourceValidator {
+                    header.append(Data("\r\nX-Nearview-Source-Version: \(validator)".utf8))
+                }
+                header.append(Data("\r\n\r\n".utf8))
+                header.append(client.responseHeader[marker.upperBound...])
+                client.responseHeader.removeAll(keepingCapacity: false)
+                client.responseHeaderSent = true
+                output = header
+            } else {
+                output = data
+            }
+            client.connection.send(content: output, completion: .contentProcessed { [weak self, weak client] sendError in
                 guard let self, let client, !client.closed else { return }
                 if let sendError { self.onDiagnostic("device response send failed [\(sendError.localizedDescription)]") }
                 if let error { self.onDiagnostic("dufs response stream failed [\(error.localizedDescription)]") }

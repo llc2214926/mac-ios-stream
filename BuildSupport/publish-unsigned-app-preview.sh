@@ -51,8 +51,6 @@ keep_final_artifacts() {
     [[ -d "$extracted/Nearview Mac.app" ]] || fail '无法从 Mac ZIP 提取最终 App'
     rm -rf "$OUTPUT/Nearview Mac.app"
     ditto "$extracted/Nearview Mac.app" "$OUTPUT/Nearview Mac.app"
-    rm -f "$MAC_ZIP" "$LICENSES_ZIP" "$SUMS" "$NOTES" "$OUTPUT/.DS_Store"
-    rm -rf "$LOG_DIR"
 }
 
 build_archive() {

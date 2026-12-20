@@ -53,9 +53,10 @@ for name, path, kind in [
     ("ios-app", "iOSApp/BrowserApp.swift", "sourcecode.swift"),
     ("shared-model", "Shared/PairingPayload.swift", "sourcecode.swift"),
     ("shared-tls", "Shared/PinnedSession.swift", "sourcecode.swift"),
+    ("shared-source-version", "Shared/NearviewSourceVersion.swift", "sourcecode.swift"),
     ("shared-device", "Shared/DevicePairing.swift", "sourcecode.swift"),
     ("shared-video-index", "Shared/VideoCatalog.swift", "sourcecode.swift"),
-    ("ios-player", "iOSApp/PinnedAssetPlayer.swift", "sourcecode.swift"),
+    ("ios-memory-buffer", "iOSApp/PlaybackMemoryBuffer.swift", "sourcecode.swift"),
     ("ios-diagnostics", "iOSApp/PlaybackDiagnostics.swift", "sourcecode.swift"),
     ("ios-vlc-player", "iOSApp/PinnedVLCPlayer.swift", "sourcecode.swift"),
     ("ios-vlc-ui", "iOSApp/PinnedVLCPlayerUI.swift", "sourcecode.swift"),
@@ -69,6 +70,7 @@ for name, path, kind in [
     ("mac-gateway", "MacApp/PairingGateway.swift", "sourcecode.swift"),
     ("mac-app", "MacApp/MacApp.swift", "sourcecode.swift"),
     ("dufs", "Resources/dufs/dufs", "compiled.mach-o.executable"),
+    ("third-party", "ThirdParty", "folder"),
     ("ios-assets", "iOSApp/Assets.xcassets", "folder.assetcatalog"),
     ("mac-assets", "MacApp/Assets.xcassets", "folder.assetcatalog"),
     ("ios-info", "BuildSupport/Info-iOS.plist", "text.plist.xml"),
@@ -88,10 +90,11 @@ for platform, name in [("ios", "Nearview-iOS.app"), ("mac", "Nearview-Mac.app")]
 build_files = {}
 for name, ref in [
     ("ios-app", "ios-app"), ("ios-model", "shared-model"), ("ios-tls", "shared-tls"),
-    ("ios-player", "ios-player"), ("ios-diagnostics", "ios-diagnostics"),
+    ("ios-source-version", "shared-source-version"), ("ios-memory-buffer", "ios-memory-buffer"), ("ios-diagnostics", "ios-diagnostics"),
     ("ios-vlc-player", "ios-vlc-player"), ("ios-vlc-ui", "ios-vlc-ui"),
     ("ios-scanner", "ios-scanner"), ("ios-discovery", "ios-discovery"),
     ("mac-app", "mac-app"), ("mac-model", "shared-model"), ("mac-tls", "shared-tls"),
+    ("mac-source-version", "shared-source-version"),
     ("mac-service", "mac-service"), ("mac-index", "mac-index"),
     ("mac-registry", "mac-registry"), ("mac-identity", "mac-identity"),
     ("mac-gateway", "mac-gateway"),
@@ -104,24 +107,26 @@ for platform in ("ios", "mac"):
     build_files[f"{platform}-assets"] = add(f"build-{platform}-assets", "PBXBuildFile", fileRef=file_refs[f"{platform}-assets"])
 build_files["ios-vlc-link"] = add("build-ios-vlc-link", "PBXBuildFile", fileRef=file_refs["ios-vlc-framework"], settings={"ATTRIBUTES": ["Link"]})
 build_files["ios-vlc-embed"] = add("build-ios-vlc-embed", "PBXBuildFile", fileRef=file_refs["ios-vlc-framework"], settings={"ATTRIBUTES": ["CodeSignOnCopy", "RemoveHeadersOnCopy"]})
-build_files["dufs-copy"] = add("build-dufs-copy", "PBXBuildFile", fileRef=file_refs["dufs-helper"], settings={"ATTRIBUTES": ["CodeSignOnCopy"]})
+build_files["dufs-copy"] = add("build-dufs-copy", "PBXBuildFile", fileRef=file_refs["dufs-helper"])
+build_files["ios-third-party"] = add("build-ios-third-party", "PBXBuildFile", fileRef=file_refs["third-party"])
+build_files["mac-third-party"] = add("build-mac-third-party", "PBXBuildFile", fileRef=file_refs["third-party"])
 
 product_group = add("group-products", "PBXGroup", children=list(products.values()), name="Products", sourceTree="<group>")
-ios_group = add("group-ios", "PBXGroup", children=[file_refs[x] for x in ("ios-app", "ios-player", "ios-diagnostics", "ios-vlc-player", "ios-vlc-ui", "ios-vlc-framework", "ios-scanner", "ios-discovery", "ios-info", "ios-entitlements", "ios-assets")], name="iOS", sourceTree="<group>")
+ios_group = add("group-ios", "PBXGroup", children=[file_refs[x] for x in ("ios-app", "ios-memory-buffer", "ios-diagnostics", "ios-vlc-player", "ios-vlc-ui", "ios-vlc-framework", "ios-scanner", "ios-discovery", "ios-info", "ios-entitlements", "ios-assets")], name="iOS", sourceTree="<group>")
 mac_group = add("group-mac", "PBXGroup", children=[file_refs[x] for x in ("mac-app", "mac-service", "mac-index", "mac-registry", "mac-identity", "mac-gateway", "mac-info", "mac-entitlements", "dufs-entitlements", "mac-assets")], name="Mac", sourceTree="<group>")
-shared_group = add("group-shared", "PBXGroup", children=[file_refs["shared-model"], file_refs["shared-tls"], file_refs["shared-video-index"], file_refs["shared-device"]], name="Shared", sourceTree="<group>")
-resource_group = add("group-resources", "PBXGroup", children=[file_refs["dufs"]], name="Resources", sourceTree="<group>")
+shared_group = add("group-shared", "PBXGroup", children=[file_refs["shared-model"], file_refs["shared-tls"], file_refs["shared-source-version"], file_refs["shared-video-index"], file_refs["shared-device"]], name="Shared", sourceTree="<group>")
+resource_group = add("group-resources", "PBXGroup", children=[file_refs["dufs"], file_refs["third-party"]], name="Resources", sourceTree="<group>")
 main_group = add("group-main", "PBXGroup", children=[ios_group, mac_group, shared_group, resource_group, product_group], sourceTree="SOURCE_ROOT")
 
 def phase(key, isa, files, **extra):
     return add(key, isa, buildActionMask=2147483647, files=files, runOnlyForDeploymentPostprocessing=0, **extra)
 
-ios_sources = phase("phase-ios-sources", "PBXSourcesBuildPhase", [build_files[x] for x in ("ios-app", "ios-model", "ios-tls", "ios-player", "ios-diagnostics", "ios-vlc-player", "ios-vlc-ui", "ios-scanner", "ios-video-index", "ios-device", "ios-discovery")])
-mac_sources = phase("phase-mac-sources", "PBXSourcesBuildPhase", [build_files[x] for x in ("mac-app", "mac-model", "mac-tls", "mac-service", "mac-index", "mac-video-index", "mac-device", "mac-registry", "mac-identity", "mac-gateway")])
+ios_sources = phase("phase-ios-sources", "PBXSourcesBuildPhase", [build_files[x] for x in ("ios-app", "ios-model", "ios-tls", "ios-source-version", "ios-memory-buffer", "ios-diagnostics", "ios-vlc-player", "ios-vlc-ui", "ios-scanner", "ios-video-index", "ios-device", "ios-discovery")])
+mac_sources = phase("phase-mac-sources", "PBXSourcesBuildPhase", [build_files[x] for x in ("mac-app", "mac-model", "mac-tls", "mac-source-version", "mac-service", "mac-index", "mac-video-index", "mac-device", "mac-registry", "mac-identity", "mac-gateway")])
 ios_frameworks = phase("phase-ios-frameworks", "PBXFrameworksBuildPhase", [build_files["ios-vlc-link"]])
 mac_frameworks = phase("phase-mac-frameworks", "PBXFrameworksBuildPhase", [])
-ios_resources = phase("phase-ios-resources", "PBXResourcesBuildPhase", [build_files["ios-assets"]])
-mac_resources = phase("phase-mac-resources", "PBXResourcesBuildPhase", [build_files["mac-assets"]])
+ios_resources = phase("phase-ios-resources", "PBXResourcesBuildPhase", [build_files["ios-assets"], build_files["ios-third-party"]])
+mac_resources = phase("phase-mac-resources", "PBXResourcesBuildPhase", [build_files["mac-assets"], build_files["mac-third-party"]])
 ios_vlc_embed = phase("phase-ios-vlc-embed", "PBXCopyFilesBuildPhase", [build_files["ios-vlc-embed"]], dstPath="", dstSubfolderSpec=10, name="Embed Frameworks")
 dufs_prepare = phase("phase-dufs-prepare", "PBXShellScriptBuildPhase", [],
                     inputPaths=["$(PROJECT_DIR)/Resources/dufs/dufs", "$(PROJECT_DIR)/BuildSupport/Dufs.entitlements"],

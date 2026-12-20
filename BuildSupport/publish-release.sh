@@ -41,7 +41,11 @@ cd "$ROOT"
 [[ -z "$(git status --porcelain)" ]] || fail '工作区有未提交更改；先检查并提交应用源码（排除所有测试代码）'
 [[ "$(git rev-parse "${TAG}^{commit}")" == "$(git rev-parse HEAD)" ]] || fail "$TAG 必须指向已提交的当前源码"
 git remote get-url origin >/dev/null 2>&1 || fail '尚未配置 GitHub origin 远端'
-git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1 || fail "$TAG 尚未推送到 origin；请先由你本人推送源码与 tag"
+REMOTE_TAGS="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")" || fail "无法查询远端标签 $TAG"
+REMOTE_TAG_COMMIT="$(printf '%s\n' "$REMOTE_TAGS" | awk -v tag="refs/tags/$TAG" '$2 == tag { sha = $1 } END { print sha }')"
+REMOTE_PEELED_COMMIT="$(printf '%s\n' "$REMOTE_TAGS" | awk -v tag="refs/tags/$TAG^{}" '$2 == tag { sha = $1 } END { print sha }')"
+[[ -n "$REMOTE_TAG_COMMIT" ]] || fail "$TAG 尚未推送到 origin；请先由你本人推送源码与 tag"
+[[ "${REMOTE_PEELED_COMMIT:-$REMOTE_TAG_COMMIT}" == "$(git rev-parse HEAD)" ]] || fail "$TAG 指向与当前 HEAD 不同的提交"
 gh auth status >/dev/null 2>&1 || fail '请先用 gh auth login 登录有该仓库发布权限的账号'
 
 REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"

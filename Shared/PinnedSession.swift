@@ -91,7 +91,7 @@ enum PinnedDownloadError: LocalizedError {
     }
 }
 
-private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, @unchecked Sendable {
+final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private let originURL: URL
     private let authorization: String
     private let fileURL: URL
@@ -108,12 +108,14 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
     private var file: FileHandle?
     private var continuation: CheckedContinuation<Int64, Error>?
     private var expectedLength: Int64?
-    private var sourceValidator: String?
+    private var sourceValidator: NearviewSourceVersion.Validator?
     private var requestedOffset: Int64 = 0
     private var written: Int64 = 0
     private var retries = 0
     private var lastProgressTime = 0.0
     private var finished = false
+    private var paused = false
+    private var started = false
 
     init(originURL: URL, username: String, credential: String, pin: String, pinsPublicKey: Bool,
          fileURL: URL, onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
@@ -129,10 +131,11 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 queue.sync {
-                    guard !finished else {
+                    guard !finished, !started else {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
+                    started = true
                     self.continuation = continuation
                     do {
                         guard FileManager.default.createFile(atPath: fileURL.path, contents: nil,
@@ -156,10 +159,52 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
         }
     }
 
+    func pause() {
+        queue.async {
+            guard !self.finished, !self.paused else { return }
+            self.paused = true
+            try? self.file?.synchronize()
+            let task = self.task
+            self.task = nil
+            task?.cancel()
+        }
+    }
+
+    func resume() {
+        queue.async {
+            guard !self.finished, self.paused else { return }
+            self.paused = false
+            if self.written > 0, self.sourceValidator == nil {
+                do {
+                    try self.file?.truncate(atOffset: 0)
+                    try self.file?.seek(toOffset: 0)
+                    self.written = 0
+                    self.expectedLength = nil
+                } catch {
+                    self.finish(.failure(error))
+                    return
+                }
+            }
+            self.startRequest()
+        }
+    }
+
+    func cancel() {
+        queue.async { self.finish(.failure(CancellationError())) }
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard !finished, let http = response as? HTTPURLResponse, http.url == originURL else {
+        guard !finished else {
+            completionHandler(.cancel)
+            return
+        }
+        guard dataTask.taskIdentifier == task?.taskIdentifier else {
+            completionHandler(.cancel)
+            return
+        }
+        guard !paused, let http = response as? HTTPURLResponse, http.url == originURL else {
             completionHandler(.cancel)
             finish(.failure(PinnedDownloadError.invalidResponse))
             return
@@ -170,7 +215,7 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
             return
         }
         let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
-        let responseValidator = Self.validator(http)
+        let responseValidator = NearviewSourceVersion.validator(http)
         if expectedLength == nil {
             sourceValidator = responseValidator
         } else if let sourceValidator {
@@ -199,7 +244,8 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !finished, let file, let expectedLength else { return }
+        guard !finished, !paused, dataTask.taskIdentifier == task?.taskIdentifier,
+              let file, let expectedLength else { return }
         let (end, overflow) = written.addingReportingOverflow(Int64(data.count))
         guard !overflow, end <= expectedLength else {
             finish(.failure(PinnedDownloadError.invalidResponse))
@@ -234,14 +280,16 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
     }
 
     private func startRequest() {
-        guard !finished, let session else { return }
+        guard !finished, !paused, task == nil, let session else { return }
         requestedOffset = written
         var request = URLRequest(url: originURL)
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("bytes=\(requestedOffset)-", forHTTPHeaderField: "Range")
-        if let sourceValidator { request.setValue(sourceValidator, forHTTPHeaderField: "If-Range") }
+        if let sourceValidator {
+            NearviewSourceVersion.apply(sourceValidator, to: &request)
+        }
         let task = session.dataTask(with: request)
         self.task = task
         task.resume()
@@ -283,11 +331,6 @@ private final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDe
         self.continuation = nil
         session?.finishTasksAndInvalidate()
         continuation?.resume(with: result)
-    }
-
-    private static func validator(_ response: HTTPURLResponse) -> String? {
-        if let etag = response.value(forHTTPHeaderField: "ETag"), !etag.hasPrefix("W/") { return etag }
-        return response.value(forHTTPHeaderField: "Last-Modified")
     }
 
     private static func parseRange(_ value: String?) -> (lower: Int64, upper: Int64, total: Int64)? {

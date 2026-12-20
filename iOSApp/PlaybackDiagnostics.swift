@@ -1,4 +1,3 @@
-import AVFoundation
 import Foundation
 
 enum LocalVideoError: LocalizedError {
@@ -51,23 +50,6 @@ enum BrowserDiagnostics {
             default: message = value.localizedDescription
             }
             return "\(message)\n诊断码：\(value.domain) (\(value.code))"
-        }
-        if value.domain == AVFoundationErrorDomain {
-            let message: String
-            switch value.code {
-            case -11828: message = "iOS 播放器无法识别此视频容器。请使用 MP4（H.264 视频、AAC 音频）格式。"
-            case -11829: message = "视频容器或索引无法解析。文件可能不完整或格式不受 iOS 支持。"
-            case -11833: message = "iOS 没有可用的解码器处理此视频/音频编码。请将副本转换为 H.264 视频和 AAC 音频。"
-            case -11821: message = "视频数据解码失败。文件可能损坏，或使用了 iOS 不支持的编码/参数。"
-            case -11849: message = "播放器无法读取媒体数据。检查 Mac 共享、局域网连接及文件是否可完整读取。"
-            case -11863: message = "视频源已不可用。确认文件未被移动或删除，并重新开启 Mac 共享。"
-            default: message = value.localizedDescription
-            }
-            let reason = value.localizedFailureReason.map { "\n原因：\($0)" } ?? ""
-            let underlying = (value.userInfo[NSUnderlyingErrorKey] as? NSError).map {
-                "\n底层错误：\($0.localizedDescription)（\($0.domain) \($0.code)）"
-            } ?? ""
-            return "\(message)\(reason)\(underlying)\n诊断码：\(value.domain) (\(value.code))"
         }
         let reason = value.localizedFailureReason.map { "\n原因：\($0)" } ?? ""
         let underlying = (value.userInfo[NSUnderlyingErrorKey] as? NSError).map {

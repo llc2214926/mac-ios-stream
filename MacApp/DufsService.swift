@@ -116,6 +116,9 @@ final class DufsService: ObservableObject {
     private var gateway: PairingGateway?
     private var endpoint: (host: String, pin: String)?
     private var generation = UUID()
+    private var isRecoveringKeychain = false
+    private var stopInProgress = false
+    private var stopCompletions: [@MainActor @Sendable () -> Void] = []
 
     init() {
         do {
@@ -183,7 +186,8 @@ final class DufsService: ObservableObject {
     }
 
     func start(rootURL: URL) async throws {
-        stop()
+        guard !isRecoveringKeychain else { throw DufsError.keychainRecoveryInProgress }
+        await withCheckedContinuation { continuation in stop { continuation.resume() } }
         logger.info("Sharing startup requested root=\(rootURL.lastPathComponent)")
         let launchID = generation
         let task = Task { @MainActor in try await launch(rootURL: rootURL, launchID: launchID) }
@@ -210,15 +214,19 @@ final class DufsService: ObservableObject {
     }
 
     func retryKeychainAccess() async throws {
+        guard !isRecoveringKeychain else { return }
+        isRecoveringKeychain = true
+        defer { isRecoveringKeychain = false }
+        let needsRegistry = registry == nil
         let restoredRegistry = try await Task.detached(priority: .userInitiated) {
-            let registry = try DeviceRegistry()
+            _ = try PairingKeychain.load("mac-devices-v1")
             _ = try PairingKeychain.load("mac-server-key-v1")
-            return registry
+            return needsRegistry ? try DeviceRegistry() : nil
         }.value
-        registry = restoredRegistry
+        if let restoredRegistry { registry = restoredRegistry }
         registryError = nil
         keychainRecoveryNeeded = false
-        status = "钥匙串访问已恢复；请重新开启共享。"
+        status = gateway == nil ? "钥匙串访问已恢复；请重新开启共享。" : "钥匙串访问已恢复；共享仍在运行。"
         refreshDevices()
         logger.info("Keychain access confirmed")
     }
@@ -323,7 +331,7 @@ final class DufsService: ObservableObject {
         try registry.setPort(port)
         let gatewayLogger = logger
         let gateway = PairingGateway(registry: registry, identity: identity, address: address, rootName: rootURL.lastPathComponent,
-                                    backendPort: UInt16(backendPort), backendCredential: backendCredential,
+                                    rootURL: rootURL, backendPort: UInt16(backendPort), backendCredential: backendCredential,
                                     indexDirectory: assets.appendingPathComponent(VideoCatalog.assetsPath.last!, isDirectory: true),
                                     indexPayload: indexPayload, onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.refreshDevices() }
@@ -349,7 +357,17 @@ final class DufsService: ObservableObject {
         logger.info("Sharing started root=\(rootURL.lastPathComponent) address=\(address) port=\(registry.port)")
     }
 
+    private func finishStop() {
+        let completions = stopCompletions
+        stopCompletions.removeAll()
+        stopInProgress = false
+        completions.forEach { $0() }
+    }
+
     func stop(completion: @escaping @MainActor @Sendable () -> Void = {}) {
+        stopCompletions.append(completion)
+        guard !stopInProgress else { return }
+        stopInProgress = true
         let wasActive = process != nil || gateway != nil || launchTask != nil || pairingPayload != nil
         generation = UUID()
         launchTask?.cancel()
@@ -369,7 +387,7 @@ final class DufsService: ObservableObject {
             let terminateAndFinish: @Sendable () -> Void = {
                 let removeDirectory: @Sendable () -> Void = {
                     if let stoppedDirectory { Self.removePrivateDirectory(stoppedDirectory) }
-                    Task { @MainActor in completion() }
+                    Task { @MainActor in self.finishStop() }
                 }
                 guard let stoppedProcess, stoppedProcess.isRunning else {
                     removeDirectory()
@@ -513,7 +531,7 @@ final class DufsService: ObservableObject {
 }
 
 private enum DufsError: LocalizedError {
-    case invalidRoot, missingDufs, noNetworkAddress, configFailed, noPort, serverDidNotStart, helperExited(String), stoppedDuringStart
+    case invalidRoot, missingDufs, noNetworkAddress, configFailed, noPort, serverDidNotStart, helperExited(String), stoppedDuringStart, keychainRecoveryInProgress
     var errorDescription: String? {
         switch self {
         case .invalidRoot: "请选择一个存在的文件夹。"
@@ -524,6 +542,7 @@ private enum DufsError: LocalizedError {
         case .serverDidNotStart: "dufs 文件服务未能启动。"
         case .helperExited(let details): "dufs 文件服务在启动时退出（\(details)）。"
         case .stoppedDuringStart: "共享服务启动期间已停止。"
+        case .keychainRecoveryInProgress: "钥匙串恢复仍在进行，请稍后再开启共享。"
         }
     }
 }
