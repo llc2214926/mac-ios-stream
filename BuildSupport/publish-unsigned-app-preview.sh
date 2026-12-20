@@ -44,13 +44,62 @@ fi
 mkdir -p "$OUTPUT" "$LOG_DIR"
 STAGE="$(mktemp -d "$ROOT/build/release/.nearview-unsigned-${TAG}.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
+PACKAGE_STAGE="$STAGE/package"
+STAGED_MAC_ZIP="$PACKAGE_STAGE/$(basename "$MAC_ZIP")"
+STAGED_IOS_IPA="$PACKAGE_STAGE/$(basename "$IOS_IPA")"
+STAGED_LICENSES_ZIP="$PACKAGE_STAGE/$(basename "$LICENSES_ZIP")"
+STAGED_SUMS="$PACKAGE_STAGE/$(basename "$SUMS")"
+STAGED_NOTES="$PACKAGE_STAGE/$(basename "$NOTES")"
 
 keep_final_artifacts() {
     local extracted="$STAGE/final-mac"
+    local target="$OUTPUT/Nearview Mac.app"
+    local replacement="$OUTPUT/.Nearview Mac.app.new"
+    local backup="$STAGE/previous-mac-app"
     ditto -x -k "$MAC_ZIP" "$extracted"
     [[ -d "$extracted/Nearview Mac.app" ]] || fail '无法从 Mac ZIP 提取最终 App'
-    rm -rf "$OUTPUT/Nearview Mac.app"
-    ditto "$extracted/Nearview Mac.app" "$OUTPUT/Nearview Mac.app"
+    rm -rf "$replacement"
+    ditto "$extracted/Nearview Mac.app" "$replacement"
+    if [[ -e "$target" ]]; then mv "$target" "$backup" || fail '无法备份现有 Mac App'; fi
+    if mv "$replacement" "$target"; then
+        rm -rf "$backup"
+    else
+        rm -rf "$replacement" "$target"
+        [[ -e "$backup" ]] && mv "$backup" "$target" || true
+        fail '无法替换最终 Mac App'
+    fi
+}
+
+promote_package_outputs() {
+    local backup="$STAGE/previous-package"
+    local target staged
+    local -a targets=("$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES")
+    local -a staged_files=("$STAGED_MAC_ZIP" "$STAGED_IOS_IPA" "$STAGED_LICENSES_ZIP" "$STAGED_SUMS" "$STAGED_NOTES")
+    local -a moved_old=()
+    local -a moved_new=()
+    mkdir -p "$backup"
+    for staged in "${staged_files[@]}"; do
+        [[ -f "$staged" ]] || fail "缺少待替换的发布文件：$staged"
+    done
+    for target in "${targets[@]}"; do
+        if [[ -e "$target" || -L "$target" ]]; then
+            if ! mv "$target" "$backup/$(basename "$target")"; then
+                for target in "${moved_old[@]}"; do mv "$backup/$(basename "$target")" "$target" || true; done
+                fail "无法备份旧发布文件：$target"
+            fi
+            moved_old+=("$target")
+        fi
+    done
+    for staged in "${staged_files[@]}"; do
+        target="$OUTPUT/$(basename "$staged")"
+        if ! mv "$staged" "$target"; then
+            for target in "${moved_new[@]}"; do rm -rf "$target"; done
+            for target in "${moved_old[@]}"; do mv "$backup/$(basename "$target")" "$target" || true; done
+            fail "无法安装新发布文件：$target"
+        fi
+        moved_new+=("$target")
+    done
+    rm -rf "$backup"
 }
 
 build_archive() {
@@ -107,19 +156,19 @@ MAC_SIGNATURE="$(codesign -dv --verbose=2 "$MAC_APP" 2>&1 || true)"
 [[ "$MAC_SIGNATURE" != *'Authority=Developer ID Application:'* ]] || fail 'Mac App 意外使用了 Developer ID 分发签名'
 
 PAYLOAD="$STAGE/ipa/Payload"
-mkdir -p "$PAYLOAD"
+mkdir -p "$PAYLOAD" "$PACKAGE_STAGE"
 ditto "$IOS_APP" "$PAYLOAD/Nearview iOS.app"
-rm -f "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES"
-ditto -c -k --sequesterRsrc --keepParent "$MAC_APP" "$MAC_ZIP"
-ditto -c -k --sequesterRsrc "$STAGE/ipa" "$IOS_IPA"
-ditto -c -k --sequesterRsrc "$ROOT/ThirdParty" "$LICENSES_ZIP"
-unzip -tq "$MAC_ZIP" || fail 'Mac ZIP 校验失败'
-unzip -tq "$IOS_IPA" || fail 'iOS IPA 校验失败'
-unzip -tq "$LICENSES_ZIP" || fail '第三方许可证包校验失败'
-unzip -Z1 "$IOS_IPA" | grep -Fq 'Payload/Nearview iOS.app/Frameworks/MobileVLCKit.framework/MobileVLCKit' || fail 'IPA 中缺少 MobileVLCKit.framework'
-unzip -Z1 "$IOS_IPA" | grep -Fq 'Payload/Nearview iOS.app/Info.plist' || fail 'IPA 中缺少 App Info.plist'
+ditto -c -k --sequesterRsrc --keepParent "$MAC_APP" "$STAGED_MAC_ZIP"
+ditto -c -k --sequesterRsrc "$STAGE/ipa" "$STAGED_IOS_IPA"
+ditto -c -k --sequesterRsrc "$ROOT/ThirdParty" "$STAGED_LICENSES_ZIP"
+unzip -tq "$STAGED_MAC_ZIP" || fail 'Mac ZIP 校验失败'
+unzip -tq "$STAGED_IOS_IPA" || fail 'iOS IPA 校验失败'
+unzip -tq "$STAGED_LICENSES_ZIP" || fail '第三方许可证包校验失败'
+IOS_ARCHIVE_FILES="$(unzip -Z1 "$STAGED_IOS_IPA")" || fail 'IPA ZIP 目录读取失败'
+[[ "$IOS_ARCHIVE_FILES" == *'Payload/Nearview iOS.app/Frameworks/MobileVLCKit.framework/MobileVLCKit'* ]] || fail 'IPA 中缺少 MobileVLCKit.framework'
+[[ "$IOS_ARCHIVE_FILES" == *'Payload/Nearview iOS.app/Info.plist'* ]] || fail 'IPA 中缺少 App Info.plist'
 
-cat >"$NOTES" <<EOF
+cat >"$STAGED_NOTES" <<EOF
 近映 ${VERSION}（build ${BUILD_NUMBER}）— 无签名测试预览版
 源码标签：${TAG}
 源码提交：$(git rev-parse HEAD)
@@ -131,14 +180,16 @@ cat >"$NOTES" <<EOF
 MobileVLCKit 使用 LGPL 2.1。许可证文本随附件提供；分发方仍需自行确认 LGPL 对可替换/重新链接、对应源代码和许可告知的适用义务。
 EOF
 (
-    cd "$OUTPUT"
-    shasum -a 256 "$(basename "$MAC_ZIP")" "$(basename "$IOS_IPA")" "$(basename "$LICENSES_ZIP")" >"$(basename "$SUMS")"
-    shasum -a 256 -c "$(basename "$SUMS")"
+    cd "$PACKAGE_STAGE"
+    shasum -a 256 "$(basename "$STAGED_MAC_ZIP")" "$(basename "$STAGED_IOS_IPA")" "$(basename "$STAGED_LICENSES_ZIP")" >"$(basename "$STAGED_SUMS")"
+    shasum -a 256 -c "$(basename "$STAGED_SUMS")"
 )
+promote_package_outputs
 printf '\n本地构建完成：\n'
 ls -lh "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES"
+IPA_ARCHIVE_FILES="$(unzip -Z1 "$IOS_IPA")" || fail 'IPA ZIP 目录读取失败'
 printf 'IPA 内 provisioning profile：'
-if unzip -Z1 "$IOS_IPA" | grep -q 'embedded.mobileprovision'; then fail 'IPA 意外包含 provisioning profile'; else echo '无'; fi
+if [[ "$IPA_ARCHIVE_FILES" == *'embedded.mobileprovision'* ]]; then fail 'IPA 意外包含 provisioning profile'; else echo '无'; fi
 
 if [[ "$BUILD_ONLY" == true ]]; then
     keep_final_artifacts

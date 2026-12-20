@@ -113,6 +113,7 @@ private final class BrowserModel: ObservableObject {
     var activeDownloadName: String? { activeDownload?.name }
     var activeDownloadPaused: Bool { activeDownload?.paused ?? false }
     private var activeDownload: DownloadJob?
+    private var activeDownloader: PinnedRangeDownload?
     private var payload: PairingPayload?
     private var directoryTask: Task<Void, Never>?
     private var directoryRequestID = UUID()
@@ -127,8 +128,7 @@ private final class BrowserModel: ObservableObject {
     deinit {
         directoryTask?.cancel()
         heartbeatTask?.cancel()
-        activeDownload?.cancelled = true
-        activeDownload?.downloader.cancel()
+        activeDownloader?.cancel()
     }
     func restore() {
         guard !didRestore else { return }
@@ -417,6 +417,7 @@ extension BrowserModel {
         let job = DownloadJob(id: id, name: file, candidate: candidate, url: url,
                               pathComponents: pathComponents, temporaryURL: temporaryURL, downloader: downloader)
         activeDownload = job
+        activeDownloader = downloader
         isDownloading = true
         downloadBytesWritten = 0
         downloadBytesExpected = nil
@@ -436,12 +437,14 @@ extension BrowserModel {
                 self.downloadBytesWritten = total
                 self.downloadBytesExpected = total
                 self.activeDownload = nil
+                self.activeDownloader = nil
                 self.isDownloading = false
                 self.downloadMessage = "已保存到本地视频：\(destination.lastPathComponent)"
                 if self.showingLocalVideos { self.loadLocalVideos() }
             } catch {
                 guard let self, let job, self.activeDownload?.id == job.id else { return }
                 self.activeDownload = nil
+                self.activeDownloader = nil
                 self.isDownloading = false
                 if !job.cancelled { self.downloadMessage = BrowserDiagnostics.failureMessage(error) }
                 if case PinnedDownloadError.httpStatus(401) = error { self.reject(job.candidate) }
