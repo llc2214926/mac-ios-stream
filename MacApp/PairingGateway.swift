@@ -63,6 +63,10 @@ enum GatewayError: LocalizedError {
 }
 
 final class PairingGateway: @unchecked Sendable {
+    // Five paired phones can use 24 range requests each without filling the shared 128 slots.
+    private static let maximumConnectionsPerHost = 24
+    private static let maximumIncompleteConnectionsPerHost = 8
+
     private final class Client: @unchecked Sendable {
         let id = UUID()
         let connection: NWConnection
@@ -72,6 +76,10 @@ final class PairingGateway: @unchecked Sendable {
         var lastActivity = Date()
         var parsed = false
         var closed = false
+        var remoteHost: String {
+            guard case let .hostPort(host, _) = connection.endpoint else { return "unknown" }
+            return String(describing: host)
+        }
         init(_ connection: NWConnection) { self.connection = connection }
     }
     private let queue = DispatchQueue(label: "nearview.device-gateway", qos: .userInitiated)
@@ -205,6 +213,17 @@ final class PairingGateway: @unchecked Sendable {
             return
         }
         let client = Client(connection)
+        let sameHost = clients.values.filter { $0.remoteHost == client.remoteHost }
+        guard sameHost.count < Self.maximumConnectionsPerHost else {
+            onDiagnostic("connection rejected: client limit reached for source")
+            connection.cancel()
+            return
+        }
+        guard sameHost.filter({ !$0.parsed }).count < Self.maximumIncompleteConnectionsPerHost else {
+            onDiagnostic("connection rejected: incomplete request limit reached for source")
+            connection.cancel()
+            return
+        }
         clients[client.id] = client
         connection.stateUpdateHandler = { [weak self, weak client] state in
             guard let self, let client else { return }
@@ -252,7 +271,7 @@ final class PairingGateway: @unchecked Sendable {
 
     private func reply(_ client: Client, status: Int = 200, body: Data, head: Bool = false) {
         guard !client.closed else { return }
-        let reason = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict", 503: "Service Unavailable"][status] ?? "Error"
+        let reason = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict", 413: "Payload Too Large", 503: "Service Unavailable"][status] ?? "Error"
         var data = Data("HTTP/1.1 \(status) \(reason)\r\nContent-Length: \(body.count)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
         if !head { data.append(body) }
         client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] error in
@@ -294,12 +313,32 @@ final class PairingGateway: @unchecked Sendable {
                 reply(client, body: try JSONEncoder().encode(SharedServerStatus(rootName: rootName)), head: request.method == "HEAD")
             } else if suffix == "__nearview_catalog" {
                 let items = components.queryItems ?? []
-                guard items.count == 1, items[0].name == "path", let relative = items[0].value,
-                      relative.isEmpty || relative.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ VideoCatalog.validName(String($0)) }) else { throw GatewayError.badRequest }
-                let location = indexDirectory.appendingPathComponent(VideoCatalog.fileName(for: relative))
+                let paths = items.filter { $0.name == "path" }
+                let offsets = items.filter { $0.name == "offset" }
+                guard (items.count == 1 || items.count == 2), paths.count == 1,
+                      offsets.count == items.count - 1,
+                      items.allSatisfy({ $0.name == "path" || $0.name == "offset" }),
+                      let relative = paths[0].value,
+                      relative.isEmpty || relative.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ VideoCatalog.validName(String($0)) }) else {
+                    throw GatewayError.badRequest
+                }
+                let offset: Int
+                if let value = offsets.first?.value {
+                    guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }),
+                          let parsed = Int(value), parsed >= 0, parsed % VideoCatalog.pageSize == 0 else { throw GatewayError.badRequest }
+                    offset = parsed
+                } else { offset = 0 }
+                let location = indexDirectory.appendingPathComponent(VideoCatalog.fileName(for: relative, offset: offset))
                 guard let size = try location.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= VideoCatalog.maximumBytes + 28 else { throw GatewayError.badRequest }
                 let encrypted = try Data(contentsOf: location)
-                let data = try AES.GCM.open(AES.GCM.SealedBox(combined: encrypted), using: indexKey, authenticating: Data(relative.utf8))
+                let data = try AES.GCM.open(AES.GCM.SealedBox(combined: encrypted), using: indexKey,
+                                            authenticating: VideoCatalog.associatedData(for: relative, offset: offset))
+                let components = relative.isEmpty ? [] : relative.split(separator: "/").map(String.init)
+                let page = try VideoCatalog.decode(data, components: components, offset: offset)
+                if offsets.isEmpty, page.nextOffset != nil {
+                    reply(client, status: 413, body: Data("此目录需要新版 iOS App 才能分段读取。".utf8), head: request.method == "HEAD")
+                    return
+                }
                 reply(client, body: data, head: request.method == "HEAD")
             } else {
                 guard !suffix.isEmpty, VideoCatalog.isVideo((suffix as NSString).lastPathComponent) else { reply(client, status: 404, body: Data()); return }

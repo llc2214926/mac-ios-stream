@@ -1,6 +1,17 @@
 import AVFoundation
 import Foundation
 
+enum LocalVideoError: LocalizedError {
+    case invalidName, unavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidName: "本地视频文件名无效。"
+        case .unavailable: "本地视频不存在或无法播放。"
+        }
+    }
+}
+
 enum BrowserError: LocalizedError {
     case invalidPairing, invalidPath, invalidResponse, listingTooLarge, http(Int)
 
@@ -9,10 +20,11 @@ enum BrowserError: LocalizedError {
         case .invalidPairing: "配对信息无效，请重新扫描 Mac 上的二维码。"
         case .invalidPath: "服务器返回了无效的文件路径。"
         case .invalidResponse: "服务器响应格式无效。"
-        case .listingTooLarge: "此目录的文件列表过大，请将文件分到子文件夹后重试。"
+        case .listingTooLarge: "此目录索引仍过大，请将文件分到子文件夹后重试。"
         case .http(401): "设备授权已失效，请扫描 Mac 上新的配对码。"
         case .http(409): "Mac 的授权设备已达上限，请调高上限或断开已有设备后重试。"
         case .http(404): "视频索引不可用或目录已移除，请确认两端均已更新，并在 Mac 重新开启共享。"
+        case .http(413): "此目录需更新 iOS App 才能分段读取。"
         case .http(let status): "无法读取视频目录（HTTP \(status)），请确认 Mac 仍在共享。"
         }
     }

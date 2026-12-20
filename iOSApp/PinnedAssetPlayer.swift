@@ -274,6 +274,7 @@ private final class PinnedAssetResourceLoader: PinnedSessionDelegate, AVAssetRes
         delegateQueue.underlyingQueue = queue
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 120
+        config.connectionProxyDictionary = [:]
         session = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 1, repeating: .seconds(1), leeway: .milliseconds(100))

@@ -7,17 +7,6 @@ import SwiftUI
 
 private typealias DirectoryEntry = VideoCatalog.Entry
 
-private enum LocalVideoError: LocalizedError {
-    case invalidName, unavailable
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidName: "本地视频文件名无效。"
-        case .unavailable: "本地视频不存在或无法播放。"
-        }
-    }
-}
-
 private enum LocalVideoStore {
     static let folderName = "近映视频"
 
@@ -171,7 +160,7 @@ private final class BrowserModel: ObservableObject {
         heartbeatTask?.cancel()
         closePlayer()
         payload = connected
-        payloadText = connected.pairingCode ?? ""
+        payloadText = ""
         rootName = connected.rootName
         hasPairing = true
         breadcrumbs = []
@@ -276,6 +265,7 @@ private final class BrowserModel: ObservableObject {
         transferRate = 0
         selectedFile = nil
     }
+
     private func openPlayer() {
         guard let payload, let file = selectedFile else { return }
         if Self.usesVLC(for: file) { openVLCPlayer(); return }
@@ -329,12 +319,20 @@ private final class BrowserModel: ObservableObject {
                 }
             }
             do {
-                let (data, endpoint) = try await read(candidate, url: { VideoCatalog.url(payload: $0, components: path) }, maximumBytes: VideoCatalog.maximumBytes + 28)
-                let listing = try candidate.version == 2 ? VideoCatalog.decode(data, components: path) : VideoCatalog.decrypt(data, payload: candidate, components: path)
+                let (allEntries, endpoint) = try await VideoCatalog.loadDirectory(
+                    version: candidate.version, key: VideoCatalog.key(for: candidate), path: path, profile: candidate
+                ) { profile, offset in
+                    do {
+                        return try await self.read(profile, url: { VideoCatalog.url(payload: $0, components: path, offset: offset) },
+                                                   maximumBytes: VideoCatalog.maximumBytes + 28)
+                    } catch BrowserError.http(404) where offset > 0 {
+                        throw VideoCatalog.DirectoryReadFailure.changed
+                    }
+                }
                 try Task.checkCancellation()
                 guard connectionID == id, directoryRequestID == requestID, !showingLocalVideos else { return }
                 try rememberEndpoint(endpoint, replacing: candidate)
-                entries = listing.entries.sorted { lhs, rhs in
+                entries = allEntries.sorted { lhs, rhs in
                     if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
                     return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
                 }
@@ -344,7 +342,8 @@ private final class BrowserModel: ObservableObject {
                 if case BrowserError.http(401) = error { reject(candidate) }
                 else {
                     status = "读取目录失败"
-                    directoryNeedsRetry = (error as NSError).domain == NSURLErrorDomain
+                    directoryNeedsRetry = (error as NSError).domain == NSURLErrorDomain ||
+                        (error as? VideoCatalog.DirectoryReadFailure)?.shouldRetryDirectory == true
                     logFailure(error, operation: "directory listing")
                     errorMessage = BrowserDiagnostics.failureMessage(error)
                 }

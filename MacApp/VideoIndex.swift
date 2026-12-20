@@ -36,6 +36,7 @@ final class VideoIndex: @unchecked Sendable {
     private let stopLock = NSLock()
     private var stopped = false
     private var nodes: [String: Node] = [:]
+    private var catalogPageCounts: [String: Int] = [:]
     private var stream: FSEventStreamRef?
     private var streamContext: Unmanaged<VideoIndex>?
     private var rootDescriptor: Int32 = -1
@@ -214,6 +215,7 @@ private extension VideoIndex {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         nodes.removeAll(keepingCapacity: true)
+        catalogPageCounts.removeAll(keepingCapacity: true)
         try buildSubtree("")
     }
 
@@ -257,7 +259,7 @@ private extension VideoIndex {
         while let path = stack.popLast() {
             guard let node = nodes.removeValue(forKey: path) else { continue }
             stack.append(contentsOf: node.children)
-            try? FileManager.default.removeItem(at: output.appendingPathComponent(VideoCatalog.fileName(for: path)))
+            removeCatalog(path)
         }
     }
 
@@ -330,23 +332,47 @@ private extension VideoIndex {
         }
     }
 
+    private func removeCatalog(_ path: String) {
+        let pages = catalogPageCounts.removeValue(forKey: path) ?? 1
+        for page in 0..<pages {
+            try? FileManager.default.removeItem(at: output.appendingPathComponent(VideoCatalog.fileName(for: path, offset: page * VideoCatalog.pageSize)))
+        }
+    }
+
     private func publish(_ path: String) throws {
         try checkRunning()
         guard let node = nodes[path] else { return }
-        let destination = output.appendingPathComponent(VideoCatalog.fileName(for: path))
         guard path.isEmpty || node.hasVideo else {
-            try? FileManager.default.removeItem(at: destination)
+            removeCatalog(path)
             return
         }
         let folders = node.children.compactMap { child -> VideoCatalog.Entry? in
             guard nodes[child]?.hasVideo == true else { return nil }
             return VideoCatalog.Entry(name: (child as NSString).lastPathComponent, isDirectory: true, size: nil)
         }
-        let data = try VideoCatalog(entries: folders + node.videos).encrypted(using: key, path: path)
-        try stopLock.withLock {
-            if stopped { throw CancellationError() }
-            try data.write(to: destination, options: .atomic)
+        let entries = folders + node.videos
+        let pageCount = max(1, (entries.count + VideoCatalog.pageSize - 1) / VideoCatalog.pageSize)
+        let snapshotID = UUID()
+        // 先写后续页，避免首屏先宣告尚不存在的页面。
+        for page in (0..<pageCount).reversed() {
+            let offset = page * VideoCatalog.pageSize
+            let end = min(offset + VideoCatalog.pageSize, entries.count)
+            let nextOffset = end < entries.count ? end : nil
+            let catalog = VideoCatalog(entries: Array(entries[offset..<end]), nextOffset: nextOffset, snapshotID: snapshotID)
+            let data = try catalog.encrypted(using: key, path: path, offset: offset)
+            let destination = output.appendingPathComponent(VideoCatalog.fileName(for: path, offset: offset))
+            try stopLock.withLock {
+                if stopped { throw CancellationError() }
+                try data.write(to: destination, options: .atomic)
+            }
         }
+        let previousPageCount = catalogPageCounts[path] ?? pageCount
+        if pageCount < previousPageCount {
+            for page in pageCount..<previousPageCount {
+                try? FileManager.default.removeItem(at: output.appendingPathComponent(VideoCatalog.fileName(for: path, offset: page * VideoCatalog.pageSize)))
+            }
+        }
+        catalogPageCounts[path] = pageCount
     }
 }
 
