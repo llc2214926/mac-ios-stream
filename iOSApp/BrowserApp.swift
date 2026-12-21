@@ -239,6 +239,7 @@ private final class BrowserModel: ObservableObject {
         guard let payload,
               payload.url(pathComponents: breadcrumbs + [entry.name]) != nil else {
             errorMessage = BrowserError.invalidPath.localizedDescription
+            logFailure(BrowserError.invalidPath, operation: "open shared video")
             return
         }
         closePlayer()
@@ -446,7 +447,10 @@ extension BrowserModel {
                 self.activeDownload = nil
                 self.activeDownloader = nil
                 self.isDownloading = false
-                if !job.cancelled { self.downloadMessage = BrowserDiagnostics.failureMessage(error) }
+                self.downloadMessage = job.cancelled
+                    ? "已取消下载"
+                    : BrowserDiagnostics.failureMessage(error)
+                if !job.cancelled { self.logFailure(error, operation: "download") }
                 if case PinnedDownloadError.httpStatus(401) = error { self.reject(job.candidate) }
             }
         }
@@ -492,6 +496,7 @@ extension BrowserModel {
             try LocalVideoStore.remove(named: entry.name)
             loadLocalVideos()
         } catch {
+            logFailure(error, operation: "delete local video")
             errorMessage = BrowserDiagnostics.failureMessage(error)
         }
     }
@@ -507,6 +512,7 @@ private extension BrowserModel {
               let url = candidate.url(pathComponents: breadcrumbs + [file]) else {
             errorMessage = BrowserError.invalidPath.localizedDescription
             status = "播放失败"
+            logFailure(BrowserError.invalidPath, operation: "open video")
             return
         }
         openVLCPlayer(url, candidate: candidate)
@@ -576,6 +582,7 @@ private extension BrowserModel {
         } catch {
             entries = []
             status = "读取本地目录失败"
+            logFailure(error, operation: "list local videos")
             errorMessage = BrowserDiagnostics.failureMessage(error)
         }
         isLoading = false
@@ -585,7 +592,11 @@ private extension BrowserModel {
         guard !entry.isDirectory else { return }
         let url: URL
         do { url = try LocalVideoStore.fileURL(named: entry.name) }
-        catch { errorMessage = BrowserDiagnostics.failureMessage(error); return }
+        catch {
+            logFailure(error, operation: "open local video")
+            errorMessage = BrowserDiagnostics.failureMessage(error)
+            return
+        }
         closePlayer()
         errorMessage = nil
         downloadMessage = nil
@@ -604,7 +615,10 @@ extension BrowserModel {
                 closePlayer()
                 selectedFile = file
                 openVLCPlayer(url, candidate: nil)
-            } catch { errorMessage = BrowserDiagnostics.failureMessage(error) }
+            } catch {
+                logFailure(error, operation: "retry local video")
+                errorMessage = BrowserDiagnostics.failureMessage(error)
+            }
             return
         }
         guard let file = selectedFile, let candidate = payload else { loadDirectory(); return }
@@ -627,6 +641,20 @@ private extension BrowserModel {
     func logFailure(_ error: Error, operation: String) {
         let value = error as NSError
         logger.error("\(operation, privacy: .public) failed: \(value.domain, privacy: .public) (\(value.code)) \(value.localizedDescription, privacy: .private)")
+        // shortcut: reports need a paired, reachable Mac; add a durable queue for offline delivery.
+        guard let candidate = payload,
+              let body = try? JSONEncoder().encode(DeviceDiagnosticReport(
+                eventID: UUID(), operation: operation, errorDomain: value.domain, errorCode: value.code,
+                message: String(value.localizedDescription.prefix(256)))) else { return }
+        Task { [weak self] in
+            guard let self, self.matches(candidate) else { return }
+            do {
+                let (_, endpoint) = try await self.read(candidate,
+                    url: { $0.url(pathComponents: ["__nearview_telemetry"]) }, method: "POST", body: body,
+                    maximumBytes: 1)
+                try self.rememberEndpoint(endpoint, replacing: candidate)
+            } catch {}
+        }
     }
 
     func deviceClaim() throws -> PairingClaim {
@@ -735,7 +763,7 @@ private struct BrowserView: View {
                     .padding(.horizontal)
                 }
                 List {
-                    if model.showingLocalVideos, let name = model.activeDownloadName {
+                    if let name = model.activeDownloadName {
                         Section("正在下载") {
                             VStack(alignment: .leading, spacing: 8) {
                                 Label(name, systemImage: "arrow.down.circle")
@@ -753,6 +781,10 @@ private struct BrowserView: View {
                                 }
                                 .font(.caption)
                             }
+                        }
+                    } else if let message = model.downloadMessage {
+                        Section("下载") {
+                            Text(message).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     ForEach(model.entries) { entry in

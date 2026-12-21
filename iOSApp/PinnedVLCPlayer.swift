@@ -330,8 +330,11 @@ private final class PinnedVLCProxy: @unchecked Sendable {
                 try await response(200, length: size, range: nil, connection)
                 return
             }
-            let bounds = try byteRange(request.headers["range"], length: size)
-            let partial = request.headers["range"] != nil
+            let multiRange = request.headers["range"]?.contains(",") == true
+            let bounds: (lower: Int64, upper: Int64)
+            if multiRange { bounds = (0, size - 1) }
+            else { bounds = try byteRange(request.headers["range"], length: size) }
+            let partial = request.headers["range"] != nil && !multiRange
             let status = partial ? 206 : 200
             let range = partial ? "bytes \(bounds.lower)-\(bounds.upper)/\(size)" : nil
             let expected = bounds.upper - bounds.lower + 1

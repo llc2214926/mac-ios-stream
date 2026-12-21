@@ -11,6 +11,14 @@ struct SharedServerStatus: Codable, Sendable {
     let rootName: String
 }
 
+struct DeviceDiagnosticReport: Codable, Sendable {
+    let eventID: UUID
+    let operation: String
+    let errorDomain: String
+    let errorCode: Int
+    let message: String
+}
+
 enum PairingSecrets {
     static func randomHex(bytes: Int) throws -> String {
         var data = [UInt8](repeating: 0, count: bytes)

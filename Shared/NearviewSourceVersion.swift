@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum NearviewSourceVersion {
@@ -13,12 +14,14 @@ enum NearviewSourceVersion {
               path.hasPrefix(pathPrefix + "/") else { return nil }
         let relative = String(path.dropFirst(pathPrefix.count + 1))
         let file = rootURL.appendingPathComponent(relative)
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
-              let size = (attributes[.size] as? NSNumber)?.uint64Value,
-              let modified = attributes[.modificationDate] as? Date else { return nil }
-        let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-        let timestamp = Int64(modified.timeIntervalSince1970 * 1_000_000_000)
-        return "\"nearview-\(size)-\(inode)-\(timestamp)\""
+        var info = stat()
+        guard lstat(file.path, &info) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_size >= 0 else { return nil }
+        let modified = info.st_mtimespec
+        let changed = info.st_ctimespec
+        let identity = "\(info.st_size)-\(info.st_ino)"
+        let timestamp = "\(modified.tv_sec)-\(modified.tv_nsec)-\(changed.tv_sec)-\(changed.tv_nsec)"
+        return "\"nearview-\(identity)-\(timestamp)\""
     }
 
     static func validator(_ response: HTTPURLResponse) -> Validator? {

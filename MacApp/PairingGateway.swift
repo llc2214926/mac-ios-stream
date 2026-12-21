@@ -296,6 +296,10 @@ final class PairingGateway: @unchecked Sendable {
             return
         }
         let suffix = String(components.path.dropFirst(registry.pathPrefix.count + 1))
+        if suffix == "__nearview_telemetry" {
+            reportDiagnostic(request, client: client, username: username, secret: secret)
+            return
+        }
         do {
             if suffix == "__nearview_pair", request.method == "POST" {
                 let claim = try JSONDecoder().decode(PairingClaim.self, from: request.body)
@@ -405,6 +409,42 @@ final class PairingGateway: @unchecked Sendable {
 }
 
 private extension PairingGateway {
+    private func reportDiagnostic(_ request: GatewayRequest, client: Client, username: String, secret: String) {
+        guard request.method == "POST" else {
+            reply(client, status: 400, body: Data("请求格式无效。".utf8))
+            return
+        }
+        guard let id = registry.authorize(username: username, password: secret) else {
+            onDiagnostic("request rejected: authorization failed")
+            reply(client, status: 401, body: Data("授权已失效，请重新配对。".utf8))
+            return
+        }
+        do {
+            let report = try JSONDecoder().decode(DeviceDiagnosticReport.self, from: request.body)
+            guard validDiagnostic(report) else { throw GatewayError.badRequest }
+            client.deviceID = id
+            if Date().timeIntervalSince(lastNotification) >= 5 { lastNotification = Date(); onChange() }
+            let message = String(report.message.unicodeScalars.prefix(256).map {
+                CharacterSet.controlCharacters.contains($0) ? " " : String($0)
+            }.joined())
+            onDiagnostic("iOS error device=\(id) event=\(report.eventID.uuidString) operation=\(report.operation) " +
+                         "domain=\(report.errorDomain) code=\(report.errorCode) message=\(message)")
+            reply(client, body: Data())
+        } catch {
+            onDiagnostic("iOS telemetry rejected: invalid report")
+            reply(client, status: 400, body: Data("诊断记录无效。".utf8))
+        }
+    }
+
+    private func validDiagnostic(_ report: DeviceDiagnosticReport) -> Bool {
+        let domainCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        let operationCharacters = domainCharacters.union(CharacterSet(charactersIn: " "))
+        return !report.operation.isEmpty && report.operation.utf8.count <= 64 &&
+            report.operation.unicodeScalars.allSatisfy(operationCharacters.contains) &&
+            !report.errorDomain.isEmpty && report.errorDomain.utf8.count <= 128 &&
+            report.errorDomain.unicodeScalars.allSatisfy(domainCharacters.contains) && report.message.utf8.count <= 1_024
+    }
+
     private func pipe(_ client: Client) {
         client.backend?.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak client] data, _, complete, error in
             guard let self, let client, !client.closed else { return }
