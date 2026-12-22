@@ -2,36 +2,27 @@ import Darwin
 import Foundation
 
 enum NearviewSourceVersion {
-    struct Validator: Equatable, Sendable {
+    struct Validator: Codable, Equatable, Sendable {
         let value: String
         let requestHeader: String
     }
 
     static let header = "X-Nearview-Source-Version"
 
-    static func forFile(rootURL: URL, pathPrefix: String, target: String) -> String? {
-        guard let path = URLComponents(string: "http://localhost" + target)?.path,
-              path.hasPrefix(pathPrefix + "/") else { return nil }
-        let relative = String(path.dropFirst(pathPrefix.count + 1))
-        let file = rootURL.appendingPathComponent(relative)
-        var info = stat()
-        guard lstat(file.path, &info) == 0,
-              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_size >= 0 else { return nil }
+    /// 仅基于设备号、inode、文件字节数与内容修改时间生成校验值，避免 macOS Spotlight / Finder 更新扩展属性（ctime）导致流或下载被误判中断。
+    static func fromStat(_ info: stat) -> String {
         let modified = info.st_mtimespec
-        let changed = info.st_ctimespec
-        let identity = "\(info.st_size)-\(info.st_ino)"
-        let timestamp = "\(modified.tv_sec)-\(modified.tv_nsec)-\(changed.tv_sec)-\(changed.tv_nsec)"
-        return "\"nearview-\(identity)-\(timestamp)\""
+        return "\"nv-\(info.st_dev)-\(info.st_ino)-\(info.st_size)-\(modified.tv_sec)-\(modified.tv_nsec)\""
     }
 
     static func validator(_ response: HTTPURLResponse) -> Validator? {
-        if let value = response.value(forHTTPHeaderField: header) {
+        if let value = response.value(forHTTPHeaderField: header), !value.isEmpty {
             return Validator(value: value, requestHeader: header)
         }
-        if let etag = response.value(forHTTPHeaderField: "ETag"), !etag.hasPrefix("W/") {
+        if let etag = response.value(forHTTPHeaderField: "ETag"), !etag.isEmpty, !etag.hasPrefix("W/") {
             return Validator(value: etag, requestHeader: "If-Range")
         }
-        if let modified = response.value(forHTTPHeaderField: "Last-Modified") {
+        if let modified = response.value(forHTTPHeaderField: "Last-Modified"), !modified.isEmpty {
             return Validator(value: modified, requestHeader: "If-Range")
         }
         return nil

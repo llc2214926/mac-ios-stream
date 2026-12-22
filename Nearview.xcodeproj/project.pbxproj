@@ -85,7 +85,7 @@
 		1757DC377B4D9F1CCA20DCE5 = {
 			isa = PBXFileReference;
 			lastKnownFileType = sourcecode.swift;
-			path = MacApp/DufsService.swift;
+			path = MacApp/SharingService.swift;
 			sourceTree = SOURCE_ROOT;
 		};
 		774018583496562681D56B22 = {
@@ -116,12 +116,6 @@
 			isa = PBXFileReference;
 			lastKnownFileType = sourcecode.swift;
 			path = MacApp/MacApp.swift;
-			sourceTree = SOURCE_ROOT;
-		};
-		B39A8704B1C14E65B8444016 = {
-			isa = PBXFileReference;
-			lastKnownFileType = compiled.mach-o.executable;
-			path = Resources/dufs/dufs;
 			sourceTree = SOURCE_ROOT;
 		};
 		D3FA2ADC37FF95EA54D9E816 = {
@@ -165,18 +159,6 @@
 			lastKnownFileType = text.plist.entitlements;
 			path = BuildSupport/Mac.entitlements;
 			sourceTree = SOURCE_ROOT;
-		};
-		C1BA38E990B11B335CE94664 = {
-			isa = PBXFileReference;
-			lastKnownFileType = text.plist.entitlements;
-			path = BuildSupport/Dufs.entitlements;
-			sourceTree = SOURCE_ROOT;
-		};
-		8DE9C9CF0F81F4AB8C8132F8 = {
-			isa = PBXFileReference;
-			lastKnownFileType = compiled.mach-o.executable;
-			path = dufs-helper;
-			sourceTree = BUILT_PRODUCTS_DIR;
 		};
 		D04ED3106E0303408D1CDBB3 = {
 			isa = PBXFileReference;
@@ -311,10 +293,6 @@
 				);
 			};
 		};
-		B2B0ED80349F2E9032084685 = {
-			isa = PBXBuildFile;
-			fileRef = 8DE9C9CF0F81F4AB8C8132F8;
-		};
 		87258FB4D975128F9F6993C7 = {
 			isa = PBXBuildFile;
 			fileRef = D3FA2ADC37FF95EA54D9E816;
@@ -361,7 +339,6 @@
 				D04FB78BD7761973B8B49C68,
 				3DDB46530DBB63F77A8FEB80,
 				DD20BB7DF2D344134A0145C4,
-				C1BA38E990B11B335CE94664,
 				35E50EE278E94C1E8B32D96B,
 			);
 			name = Mac;
@@ -382,7 +359,6 @@
 		C3CD43B07B89B9C4C50273A3 = {
 			isa = PBXGroup;
 			children = (
-				B39A8704B1C14E65B8444016,
 				D3FA2ADC37FF95EA54D9E816,
 			);
 			name = Resources;
@@ -479,33 +455,6 @@
 			dstSubfolderSpec = 10;
 			name = "Embed Frameworks";
 		};
-		BE323A26E3618672F5F3C24F = {
-			isa = PBXShellScriptBuildPhase;
-			buildActionMask = 2147483647;
-			files = ();
-			runOnlyForDeploymentPostprocessing = 0;
-			inputPaths = (
-				"$(PROJECT_DIR)/Resources/dufs/dufs",
-				"$(PROJECT_DIR)/BuildSupport/Dufs.entitlements",
-			);
-			outputPaths = (
-				"$(BUILT_PRODUCTS_DIR)/dufs-helper",
-			);
-			name = "Prepare sandboxed dufs helper";
-			shellPath = /bin/sh;
-			shellScript = "set -eu\nhelper=\"$BUILT_PRODUCTS_DIR/dufs-helper\"\ncp \"$PROJECT_DIR/Resources/dufs/dufs\" \"$helper\"\n/usr/bin/codesign --force --sign - --identifier app.nearview.mac.dufs --options runtime --entitlements \"$PROJECT_DIR/BuildSupport/Dufs.entitlements\" \"$helper\"\n";
-		};
-		9B651EF3196D62BDDF8F2438 = {
-			isa = PBXCopyFilesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				B2B0ED80349F2E9032084685,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			dstPath = "";
-			dstSubfolderSpec = 6;
-			name = "Copy dufs to MacOS";
-		};
 		2879CB63FFAEEE98C564D678 = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -531,8 +480,8 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = BuildSupport/iOS.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
-				MARKETING_VERSION = 0.3.0;
+				CURRENT_PROJECT_VERSION = 10;
+				MARKETING_VERSION = 0.4.0;
 				GENERATE_INFOPLIST_FILE = YES;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(inherited) $(PROJECT_DIR)/Vendor/MobileVLCKit.xcframework/ios-arm64";
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(inherited) $(PROJECT_DIR)/Vendor/MobileVLCKit.xcframework/ios-arm64-simulator";
@@ -552,8 +501,8 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = BuildSupport/iOS.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
-				MARKETING_VERSION = 0.3.0;
+				CURRENT_PROJECT_VERSION = 10;
+				MARKETING_VERSION = 0.4.0;
 				GENERATE_INFOPLIST_FILE = YES;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(inherited) $(PROJECT_DIR)/Vendor/MobileVLCKit.xcframework/ios-arm64";
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(inherited) $(PROJECT_DIR)/Vendor/MobileVLCKit.xcframework/ios-arm64-simulator";
@@ -573,8 +522,8 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = BuildSupport/Mac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
-				MARKETING_VERSION = 0.3.0;
+				CURRENT_PROJECT_VERSION = 10;
+				MARKETING_VERSION = 0.4.0;
 				ENABLE_APP_SANDBOX = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = BuildSupport/Info-Mac.plist;
@@ -593,8 +542,8 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = BuildSupport/Mac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
-				MARKETING_VERSION = 0.3.0;
+				CURRENT_PROJECT_VERSION = 10;
+				MARKETING_VERSION = 0.4.0;
 				ENABLE_APP_SANDBOX = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = BuildSupport/Info-Mac.plist;
@@ -658,8 +607,6 @@
 				BF0C886F2AB7444E6AD6F463,
 				5E4B14DFF6EEC0F9BDEFF9DB,
 				FCE661C83F87B329D425E8D3,
-				BE323A26E3618672F5F3C24F,
-				9B651EF3196D62BDDF8F2438,
 			);
 			buildRules = ();
 			dependencies = ();

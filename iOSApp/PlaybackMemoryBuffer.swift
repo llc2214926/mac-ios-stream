@@ -1,142 +1,153 @@
 import Foundation
 
+/// 多区间 LRU 内存缓存（上限 96 MiB）：
+/// - 支持任意非对齐偏移写入（包括 MP4 末尾 moov / MKV 末尾 Cues 索引探测），块内连续区间自动合并；
+/// - 固定文件首部（前 2 MiB）与尾部（末 4 MiB）元数据块免于淘汰，拖动进度条无需反复重拉索引。
 final class PlaybackMemoryBuffer: @unchecked Sendable {
-    // shortcut: retain one contiguous offset window; add multi-range caching for frequent distant seeks.
-    static let capacity = 100 * 1_024 * 1_024
-    private static let segmentSize = 1 * 1_024 * 1_024
-    private struct Segment {
-        var offset: Int64
-        var data: Data
+    static let capacity = 96 * 1_024 * 1_024
+    private static let blockSize = 1 * 1_024 * 1_024
+    private static let pinnedHeadBytes: Int64 = 2 * 1_024 * 1_024
+    private static let pinnedTailBytes: Int64 = 4 * 1_024 * 1_024
+
+    private struct Block {
+        let index: Int64
+        var startInBlock: Int
+        var endInBlock: Int
+        var data: Data // 长度恒等于 endInBlock - startInBlock
+        var lastAccessTick: UInt64
+        var pinned: Bool
     }
 
     private let lock = NSLock()
-    private var segments: [Segment] = []
-    private var byteCount = 0
+    private var blocks: [Int64: Block] = [:]
+    private var totalBytes = 0
+    private var tick: UInt64 = 0
+    private var totalFileLength: Int64 = 0
 
-    func read(from lower: Int64, through upper: Int64) -> Data? {
+    func setFileLength(_ length: Int64) {
         lock.lock()
-        defer { lock.unlock() }
-        guard let first = segments.first, lower >= first.offset, upper >= lower else { return nil }
-        let length = min(Int64(Self.segmentSize), upper - lower + 1)
-        let limit = lower + length
-        var cursor = lower
-        var result = Data()
-        for segment in segments {
-            let end = segment.offset + Int64(segment.data.count)
-            if end <= cursor { continue }
-            if segment.offset > cursor { break }
-            let next = min(limit, end)
-            result.append(segment.data.subdata(in: Int(cursor - segment.offset)..<Int(next - segment.offset)))
-            cursor = next
-            if cursor == limit { return result }
+        totalFileLength = max(0, length)
+        let tailStartIndex = max(0, (totalFileLength - Self.pinnedTailBytes) / Int64(Self.blockSize))
+        for key in blocks.keys {
+            if key * Int64(Self.blockSize) < Self.pinnedHeadBytes || key >= tailStartIndex {
+                blocks[key]?.pinned = true
+            }
         }
-        return result.isEmpty ? nil : result
+        lock.unlock()
     }
 
-    func store(_ data: Data, at position: Int64) {
-        guard position >= 0, !data.isEmpty else { return }
-        var incoming = data
-        var incomingOffset = position
-        if incoming.count > Self.capacity {
-            let removed = incoming.count - Self.capacity
-            incoming = Data(incoming.suffix(Self.capacity))
-            let (offset, overflow) = incomingOffset.addingReportingOverflow(Int64(removed))
-            guard !overflow else { return }
-            incomingOffset = offset
-        }
-        let (incomingEnd, overflow) = incomingOffset.addingReportingOverflow(Int64(incoming.count))
-        guard !overflow else { return }
-
+    /// 读取从 `lower` 开始的连续已缓存字节（单次最多返回 1 MiB 切片）。
+    func read(from lower: Int64, through upper: Int64) -> Data? {
+        guard lower >= 0, upper >= lower else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        guard let first = segments.first, let last = segments.last else {
-            append(incoming, at: incomingOffset)
-            trim(fromFront: true)
-            return
+
+        let blockIndex = lower / Int64(Self.blockSize)
+        let offsetInBlock = Int(lower % Int64(Self.blockSize))
+        guard var block = blocks[blockIndex],
+              offsetInBlock >= block.startInBlock,
+              offsetInBlock < block.endInBlock else {
+            return nil
         }
-        let start = first.offset
-        let end = last.offset + Int64(last.data.count)
-        if incomingOffset > end || incomingEnd < start {
-            segments.removeAll(keepingCapacity: true)
-            byteCount = 0
-            append(incoming, at: incomingOffset)
-            trim(fromFront: true)
-            return
+        tick &+= 1
+        block.lastAccessTick = tick
+        blocks[blockIndex] = block
+
+        let localStart = offsetInBlock - block.startInBlock
+        let available = block.endInBlock - offsetInBlock
+        let maxReadable = min(available, Int(min(Int64(Self.blockSize), upper - lower + 1)))
+        guard maxReadable > 0 else { return nil }
+        return block.data.subdata(in: localStart..<(localStart + maxReadable))
+    }
+
+    /// 写入从任意 `position` 开始的连续字节；支持块内任意起点创建、前后衔接与覆盖合并。
+    func store(_ data: Data, at position: Int64) {
+        guard position >= 0, !data.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var cursor = position
+        var sourceOffset = 0
+        let blockLen = Int64(Self.blockSize)
+        let tailStartIndex = totalFileLength > 0
+            ? max(0, (totalFileLength - Self.pinnedTailBytes) / blockLen)
+            : Int64.max
+
+        while sourceOffset < data.count {
+            let blockIndex = cursor / blockLen
+            let startOffset = Int(cursor % blockLen)
+            let take = min(Self.blockSize - startOffset, data.count - sourceOffset)
+            let endOffset = startOffset + take
+            let slice = data.subdata(in: sourceOffset..<(sourceOffset + take))
+
+            tick &+= 1
+            let isPinned = (cursor < Self.pinnedHeadBytes) || (blockIndex >= tailStartIndex)
+
+            if var existing = blocks[blockIndex] {
+                // 若新区间与已有区间重叠或紧邻，直接合并为单一连续区间；否则保留更大或更新的区间
+                if endOffset >= existing.startInBlock && startOffset <= existing.endInBlock {
+                    let mergedStart = min(existing.startInBlock, startOffset)
+                    let mergedEnd = max(existing.endInBlock, endOffset)
+                    var merged = Data(count: mergedEnd - mergedStart)
+                    let oldDestRange = (existing.startInBlock - mergedStart)..<(existing.endInBlock - mergedStart)
+                    merged.replaceSubrange(oldDestRange, with: existing.data)
+                    let newDestRange = (startOffset - mergedStart)..<(endOffset - mergedStart)
+                    merged.replaceSubrange(newDestRange, with: slice)
+
+                    totalBytes += merged.count - existing.data.count
+                    existing.startInBlock = mergedStart
+                    existing.endInBlock = mergedEnd
+                    existing.data = merged
+                    existing.lastAccessTick = tick
+                    existing.pinned = existing.pinned || isPinned
+                    blocks[blockIndex] = existing
+                } else if slice.count >= existing.data.count {
+                    totalBytes += slice.count - existing.data.count
+                    blocks[blockIndex] = Block(
+                        index: blockIndex,
+                        startInBlock: startOffset,
+                        endInBlock: endOffset,
+                        data: slice,
+                        lastAccessTick: tick,
+                        pinned: existing.pinned || isPinned
+                    )
+                }
+            } else {
+                blocks[blockIndex] = Block(
+                    index: blockIndex,
+                    startInBlock: startOffset,
+                    endInBlock: endOffset,
+                    data: slice,
+                    lastAccessTick: tick,
+                    pinned: isPinned
+                )
+                totalBytes += slice.count
+            }
+
+            cursor += Int64(take)
+            sourceOffset += take
         }
-        if incomingOffset < start {
-            let count = min(Int(start - incomingOffset), incoming.count)
-            prepend(Data(incoming.prefix(count)), at: incomingOffset)
-        }
-        let currentEnd = segments[segments.count - 1].offset + Int64(segments[segments.count - 1].data.count)
-        if incomingEnd > currentEnd {
-            let suffixStart = Int(currentEnd - incomingOffset)
-            append(Data(incoming.suffix(from: suffixStart)), at: currentEnd)
-        }
-        trim(fromFront: incomingOffset >= start)
+
+        evictIfNeeded()
     }
 
     func clear() {
         lock.lock()
-        segments.removeAll(keepingCapacity: false)
-        byteCount = 0
+        blocks.removeAll(keepingCapacity: false)
+        totalBytes = 0
         lock.unlock()
     }
 
-    private func append(_ data: Data, at offset: Int64) {
-        var sourceOffset = 0
-        var nextOffset = offset
-        if let last = segments.indices.last {
-            let lastEnd = segments[last].offset + Int64(segments[last].data.count)
-            if lastEnd == nextOffset, segments[last].data.count < Self.segmentSize {
-                let count = min(Self.segmentSize - segments[last].data.count, data.count)
-                segments[last].data.append(data.subdata(in: 0..<count))
-                byteCount += count
-                sourceOffset = count
-                nextOffset += Int64(count)
+    private func evictIfNeeded() {
+        while totalBytes > Self.capacity, !blocks.isEmpty {
+            let candidate = blocks.values
+                .filter { !$0.pinned }
+                .min(by: { $0.lastAccessTick < $1.lastAccessTick })
+                ?? blocks.values.min(by: { $0.lastAccessTick < $1.lastAccessTick })
+            guard let victim = candidate, let removed = blocks.removeValue(forKey: victim.index) else {
+                break
             }
-        }
-        while sourceOffset < data.count {
-            let count = min(Self.segmentSize, data.count - sourceOffset)
-            segments.append(Segment(offset: nextOffset, data: data.subdata(in: sourceOffset..<(sourceOffset + count))))
-            byteCount += count
-            sourceOffset += count
-            nextOffset += Int64(count)
-        }
-    }
-
-    private func prepend(_ data: Data, at offset: Int64) {
-        var prefix: [Segment] = []
-        var sourceOffset = 0
-        var nextOffset = offset
-        while sourceOffset < data.count {
-            let count = min(Self.segmentSize, data.count - sourceOffset)
-            prefix.append(Segment(offset: nextOffset, data: data.subdata(in: sourceOffset..<(sourceOffset + count))))
-            sourceOffset += count
-            nextOffset += Int64(count)
-        }
-        segments.insert(contentsOf: prefix, at: 0)
-        byteCount += data.count
-    }
-
-    private func trim(fromFront: Bool) {
-        while byteCount > Self.capacity {
-            let excess = byteCount - Self.capacity
-            let index = fromFront ? 0 : segments.count - 1
-            let count = segments[index].data.count
-            if count <= excess {
-                byteCount -= count
-                if fromFront { segments.removeFirst() }
-                else { segments.removeLast() }
-            } else {
-                let amount = fromFront ? excess : count - excess
-                if fromFront {
-                    segments[index].data.removeSubrange(0..<amount)
-                    segments[index].offset += Int64(amount)
-                } else {
-                    segments[index].data.removeSubrange(amount..<count)
-                }
-                byteCount -= excess
-            }
+            totalBytes -= removed.data.count
         }
     }
 }

@@ -137,7 +137,6 @@ MAC_APP="$STAGE/mac.xcarchive/Products/Applications/Nearview Mac.app"
 [[ -d "$IOS_APP" && -d "$MAC_APP" ]] || fail 'Xcode Archive 中缺少 iOS 或 Mac App'
 [[ ! -e "$IOS_APP/embedded.mobileprovision" ]] || fail 'iOS Archive 意外包含 provisioning profile'
 [[ -f "$IOS_APP/Frameworks/MobileVLCKit.framework/MobileVLCKit" ]] || fail 'iOS App 缺少 MobileVLCKit'
-[[ -f "$MAC_APP/Contents/MacOS/dufs-helper" ]] || fail 'Mac App 缺少 dufs helper'
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$IOS_APP/Info.plist")" == 'app.nearview.ios' ]] || fail 'iOS Bundle ID 不匹配'
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$IOS_APP/Info.plist")" == "$VERSION" ]] || fail 'iOS App 版本不匹配'
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$IOS_APP/Info.plist")" == "$BUILD_NUMBER" ]] || fail 'iOS App build number 不匹配'

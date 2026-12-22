@@ -1,30 +1,44 @@
 import Foundation
 
 enum LocalVideoError: LocalizedError {
-    case invalidName, unavailable
+    case invalidName
+    case unavailable
 
     var errorDescription: String? {
         switch self {
         case .invalidName: "本地视频文件名无效。"
-        case .unavailable: "本地视频不存在或无法播放。"
+        case .unavailable: "本地视频不存在或无法读取。"
         }
     }
 }
 
 enum BrowserError: LocalizedError {
-    case invalidPairing, invalidPath, invalidResponse, listingTooLarge, http(Int)
+    case invalidPairing
+    case invalidPath
+    case invalidResponse
+    case listingTooLarge
+    case http(Int)
 
     var errorDescription: String? {
         switch self {
-        case .invalidPairing: "配对信息无效，请重新扫描 Mac 上的二维码。"
-        case .invalidPath: "服务器返回了无效的文件路径。"
-        case .invalidResponse: "服务器响应格式无效。"
-        case .listingTooLarge: "此目录索引仍过大，请将文件分到子文件夹后重试。"
-        case .http(401): "设备授权已失效，请扫描 Mac 上新的配对码。"
-        case .http(409): "Mac 的授权设备已达上限，请调高上限或断开已有设备后重试。"
-        case .http(404): "视频索引不可用或目录已移除，请确认两端均已更新，并在 Mac 重新开启共享。"
-        case .http(413): "此目录需更新 iOS App 才能分段读取。"
-        case .http(let status): "无法读取视频目录（HTTP \(status)），请确认 Mac 仍在共享。"
+        case .invalidPairing:
+            "配对信息无效，请重新扫描 Mac 上的二维码。"
+        case .invalidPath:
+            "文件路径无效。"
+        case .invalidResponse:
+            "Mac 返回的响应格式无效。"
+        case .listingTooLarge:
+            "当前目录包含过多条目，请分到子文件夹后重试。"
+        case .http(401):
+            "配对授权已失效或已在 Mac 端解除绑定，请重新扫码配对。"
+        case .http(404):
+            "该目录或视频已不存在，请下拉刷新目录。"
+        case .http(409):
+            "Mac 端资源状态已变更，请刷新后重试。"
+        case .http(413):
+            "此目录条目较多，请确认两端均为最新版本。"
+        case .http(let status):
+            "请求失败（HTTP \(status)），请确认 Mac 仍在开启共享。"
         }
     }
 }
@@ -32,29 +46,30 @@ enum BrowserError: LocalizedError {
 enum BrowserDiagnostics {
     static func failureMessage(_ error: Error) -> String {
         if let error = error as? BrowserError { return error.localizedDescription }
+        if let error = error as? PinnedDownloadError { return error.localizedDescription }
+        if let error = error as? StreamProxyError { return error.localizedDescription }
+        if let error = error as? LocalVideoError { return error.localizedDescription }
+
         let value = error as NSError
         if value.domain == NSCocoaErrorDomain, value.code == CocoaError.coderReadCorrupt.rawValue {
-            return "配对信息或服务器目录数据不完整。重新扫描 Mac 当前显示的配对码；如果错误发生在读取目录时，请在 Mac 重新开启共享。\n诊断码：\(value.domain) (\(value.code))"
+            return "配对码或目录数据不完整，请重新扫描 Mac 当前显示的二维码。"
         }
         if value.domain == NSURLErrorDomain {
-            let message: String
             switch value.code {
-            case -1001: message = "连接超时。确认两端连接同一 Wi-Fi/局域网，Mac 共享仍开启，且没有访客网络隔离。"
-            case -1003: message = "无法找到 Mac 的网络地址。确认 Mac 和 iPhone 在同一局域网后重试。"
-            case -1004: message = "无法连接到 Mac 的共享服务。检查 Mac 是否仍在共享，或重新开启共享。"
-            case -1005: message = "局域网连接中断。检查 Wi-Fi 信号后重试。"
-            case -1009: message = "网络当前不可用。连接到与 Mac 相同的 Wi-Fi/局域网后重试。"
-            case -1011: message = "Mac 返回了无效的网络响应。请更新两端应用并重新开启共享。"
-            case -1022: message = "iOS 网络安全策略阻止了连接。请更新应用，并确认连接使用近映提供的安全地址。"
-            case -1206...(-1200): message = "Mac 的安全身份验证失败。确认扫描的是当前 Mac 配对码、Mac 时间正确，并重新开启共享后再配对。"
-            default: message = value.localizedDescription
+            case -1001:
+                return "连接 Mac 超时。请确认 Mac 与 iPhone 连接同一 Wi-Fi，且未开启访客网络/AP 隔离。"
+            case -1003, -1004:
+                return "无法连接到 Mac 共享服务。请确认 Mac 已点击“开启共享”并处于同一 Wi-Fi 网段。"
+            case -1005:
+                return "Wi-Fi 连接中断，请检查信号后重试。"
+            case -1009:
+                return "当前无局域网连接，请先连接与 Mac 相同的 Wi-Fi。"
+            case -1206...(-1200):
+                return "TLS 安全校验未通过。请确认系统时间正常，或重新扫描最新配对码。"
+            default:
+                return "\(value.localizedDescription)（网络错误 \(value.code)）"
             }
-            return "\(message)\n诊断码：\(value.domain) (\(value.code))"
         }
-        let reason = value.localizedFailureReason.map { "\n原因：\($0)" } ?? ""
-        let underlying = (value.userInfo[NSUnderlyingErrorKey] as? NSError).map {
-            "\n底层错误：\($0.localizedDescription)（\($0.domain) \($0.code)）"
-        } ?? ""
-        return "\(value.localizedDescription)\(reason)\(underlying)\n诊断码：\(value.domain) (\(value.code))"
+        return value.localizedDescription
     }
 }

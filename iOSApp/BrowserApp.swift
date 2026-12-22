@@ -1,57 +1,105 @@
 import Foundation
 import OSLog
 import SwiftUI
+import UIKit
 
 private typealias DirectoryEntry = VideoCatalog.Entry
+
+struct LocalVideoItem: Identifiable, Equatable, Sendable {
+    let name: String
+    let url: URL
+    let size: Int64
+    let modifiedAt: Date
+
+    var id: String { name }
+}
 
 private enum LocalVideoStore {
     static let folderName = "近映视频"
 
     static func directory() throws -> URL {
-        let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
-                                                    appropriateFor: nil, create: true)
+        let documents = try FileManager.default.url(
+            for: .documentDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
         let directory = documents.appendingPathComponent(folderName, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
 
-    static func cleanupPartials() {
-        let directories = [FileManager.default.temporaryDirectory, try? directory()].compactMap { $0 }
-        let files = directories.flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
-        files.filter { $0.lastPathComponent.hasPrefix(".nearview-") && $0.pathExtension == "partial" }
-            .forEach { try? FileManager.default.removeItem(at: $0) }
+    static func downloadsStagingDirectory() throws -> URL {
+        let support = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        var directory = support.appendingPathComponent("NearviewDownloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? directory.setResourceValues(values)
+        return directory
     }
 
-    static func entries() throws -> [DirectoryEntry] {
-        try FileManager.default.contentsOfDirectory(at: directory(),
-                                                    includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
-                                                    options: [.skipsHiddenFiles]).compactMap { url in
-            guard VideoCatalog.isVideo(url.lastPathComponent) else { return nil }
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
-            return DirectoryEntry(name: url.lastPathComponent, isDirectory: false,
-                                  size: values.fileSize.map { UInt64(max(0, $0)) })
+    static func cleanupLegacyTmpPartials() {
+        let tmp = FileManager.default.temporaryDirectory
+        let files = (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.lastPathComponent.hasPrefix(".nearview-") && file.pathExtension == "partial" {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    static func items() throws -> [LocalVideoItem] {
+        let dir = try directory()
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        )
+        return urls.compactMap { url in
+            guard VideoCatalog.isVideo(url.lastPathComponent),
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true,
+                  let size = values.fileSize, size > 0 else {
+                return nil
+            }
+            return LocalVideoItem(
+                name: url.lastPathComponent,
+                url: url,
+                size: Int64(size),
+                modifiedAt: values.contentModificationDate ?? .distantPast
+            )
+        }.sorted { lhs, rhs in
+            if lhs.modifiedAt != rhs.modifiedAt { return lhs.modifiedAt > rhs.modifiedAt }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
     }
 
     static func fileURL(named name: String) throws -> URL {
         guard VideoCatalog.isVideo(name) else { throw LocalVideoError.invalidName }
         let url = try directory().appendingPathComponent(name, isDirectory: false)
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw LocalVideoError.unavailable }
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? 0) > 0 else {
+            throw LocalVideoError.unavailable
+        }
         return url
     }
 
     static func destination(for name: String) throws -> URL {
         guard VideoCatalog.isVideo(name) else { throw LocalVideoError.invalidName }
-        let directory = try directory()
-        let original = directory.appendingPathComponent(name, isDirectory: false)
+        let dir = try directory()
+        let original = dir.appendingPathComponent(name, isDirectory: false)
         guard FileManager.default.fileExists(atPath: original.path) else { return original }
         let base = original.deletingPathExtension().lastPathComponent
         let ext = original.pathExtension
         var suffix = 2
         while true {
-            let candidate = directory.appendingPathComponent("\(base) (\(suffix)).\(ext)", isDirectory: false)
+            let candidate = dir.appendingPathComponent("\(base) (\(suffix)).\(ext)", isDirectory: false)
             if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
             suffix += 1
         }
@@ -60,61 +108,99 @@ private enum LocalVideoStore {
     static func remove(named name: String) throws {
         try FileManager.default.removeItem(at: fileURL(named: name))
     }
+
+    static func availableDiskBytes() -> Int64? {
+        guard let docs = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false),
+              let values = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+              let available = values.volumeAvailableCapacityForImportantUsage else {
+            return nil
+        }
+        return available
+    }
 }
 
-private final class DownloadJob {
+enum DownloadTaskState: String, Codable, Equatable, Sendable {
+    case queued
+    case downloading
+    case paused
+    case failed
+}
+
+struct DownloadTaskRecord: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     let name: String
-    let candidate: PairingPayload
-    let url: URL
     let pathComponents: [String]
-    let temporaryURL: URL
-    let downloader: PinnedRangeDownload
-    var paused = false
-    var cancelled = false
-    var task: Task<Void, Never>?
+    var bytesWritten: Int64
+    var expectedBytes: Int64?
+    var bytesPerSecond: Double
+    var state: DownloadTaskState
+    var validator: NearviewSourceVersion.Validator?
+    var errorDescription: String?
 
-    init(id: UUID, name: String, candidate: PairingPayload, url: URL, pathComponents: [String],
-         temporaryURL: URL, downloader: PinnedRangeDownload) {
-        self.id = id
-        self.name = name
-        self.candidate = candidate
-        self.url = url
-        self.pathComponents = pathComponents
-        self.temporaryURL = temporaryURL
-        self.downloader = downloader
+    var relativeKey: String { pathComponents.joined(separator: "/") }
+
+    var fraction: Double {
+        guard let total = expectedBytes, total > 0 else { return 0 }
+        return min(1, max(0, Double(bytesWritten) / Double(total)))
     }
+}
+
+enum PlayerPlaylistItem: Equatable, Identifiable {
+    case remote(pathComponents: [String], name: String)
+    case local(item: LocalVideoItem)
+
+    var id: String {
+        switch self {
+        case .remote(let path, _): "remote:" + path.joined(separator: "/")
+        case .local(let item): "local:" + item.name
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .remote(_, let name): name
+        case .local(let item): item.name
+        }
+    }
+}
+
+enum AppTab: Hashable {
+    case shared
+    case local
 }
 
 @MainActor
 private final class BrowserModel: ObservableObject {
+    @Published var activeTab: AppTab = .shared
     @Published var payloadText = ""
+    @Published var sharedSearchText = ""
+    @Published var localSearchText = ""
+
     @Published private(set) var entries: [DirectoryEntry] = []
     @Published private(set) var breadcrumbs: [String] = []
-    @Published private(set) var selectedFile: String?
-    @Published private(set) var vlcPlayback: PinnedVLCPlayback?
-    @Published private(set) var transferRate = 0.0
+    @Published private(set) var localVideos: [LocalVideoItem] = []
+    @Published private(set) var downloadTasks: [DownloadTaskRecord] = []
+
     @Published private(set) var rootName = "近映"
-    @Published private(set) var status = "未连接"
+    @Published private(set) var status = "未配对"
+    @Published private(set) var isConnected = false
     @Published private(set) var errorMessage: String?
-    @Published private(set) var isLoading = false
+    @Published private(set) var pairingErrorMessage: String?
+    @Published private(set) var isLoadingDirectory = false
     @Published private(set) var isConnecting = false
     @Published private(set) var hasPairing = false
-    @Published private(set) var showingLocalVideos = false
-    @Published private(set) var isDownloading = false
-    @Published private(set) var downloadMessage: String?
-    @Published private(set) var downloadBytesWritten: Int64 = 0
-    @Published private(set) var downloadBytesExpected: Int64?
 
-    var downloadFraction: Double {
-        guard let total = downloadBytesExpected, total > 0 else { return 0 }
-        return min(1, Double(downloadBytesWritten) / Double(total))
-    }
-    var activeDownloadName: String? { activeDownload?.name }
-    var activeDownloadPaused: Bool { activeDownload?.paused ?? false }
-    private var activeDownload: DownloadJob?
-    private var activeDownloader: PinnedRangeDownload?
+    // 全屏播放器状态
+    @Published var isPresentingPlayer = false
+    @Published private(set) var activePlayback: PinnedVLCPlayback?
+    @Published private(set) var playerErrorMessage: String?
+    @Published private(set) var transferRate: Double = 0
+    @Published private(set) var playlist: [PlayerPlaylistItem] = []
+    @Published private(set) var currentPlaylistIndex: Int = 0
+
+    private let sessionPool = PinnedSessionPool()
     private var payload: PairingPayload?
+    private var lastServerRevision: UInt64 = 0
     private var directoryTask: Task<Void, Never>?
     private var directoryRequestID = UUID()
     private var heartbeatTask: Task<Void, Never>?
@@ -122,207 +208,315 @@ private final class BrowserModel: ObservableObject {
     private var connectionID = UUID()
     private var didRestore = false
     private var directoryNeedsRetry = false
+
+    // 下载引擎运行态
+    private var runningDownloadID: UUID?
+    private var runningDownloader: PinnedRangeDownload?
+    private var runningDownloadSwiftTask: Task<Void, Never>?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var suspendedDownloadsForBackground = false
+
     private static let profileAccount = "ios-pairing-v2"
     private let logger = Logger(subsystem: "app.nearview.ios", category: "browser")
 
-    deinit {
-        directoryTask?.cancel()
-        heartbeatTask?.cancel()
-        activeDownloader?.cancel()
+    var currentFolderTitle: String {
+        breadcrumbs.last ?? rootName
     }
+
+    var filteredSharedEntries: [DirectoryEntry] {
+        let query = sharedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return entries }
+        return entries.filter { $0.name.localizedCaseInsensitiveContains(query) }
+    }
+
+    var filteredLocalVideos: [LocalVideoItem] {
+        let query = localSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return localVideos }
+        return localVideos.filter { $0.name.localizedCaseInsensitiveContains(query) }
+    }
+
+    var activeDownloadBadgeCount: Int {
+        downloadTasks.filter { $0.state == .downloading || $0.state == .queued }.count
+    }
+
+    var localDownloadedNames: Set<String> {
+        Set(localVideos.map(\.name))
+    }
+
+    var totalLocalBytes: Int64 {
+        localVideos.reduce(0) { $0 + $1.size }
+    }
+
+    var availableDiskBytes: Int64? {
+        LocalVideoStore.availableDiskBytes()
+    }
+
+    var canPlayPrevious: Bool {
+        currentPlaylistIndex > 0 && currentPlaylistIndex < playlist.count
+    }
+
+    var canPlayNext: Bool {
+        currentPlaylistIndex + 1 < playlist.count
+    }
+
+    var currentPlayingItem: PlayerPlaylistItem? {
+        guard currentPlaylistIndex >= 0, currentPlaylistIndex < playlist.count else { return nil }
+        return playlist[currentPlaylistIndex]
+    }
+
     func restore() {
         guard !didRestore else { return }
         didRestore = true
-        LocalVideoStore.cleanupPartials()
+        LocalVideoStore.cleanupLegacyTmpPartials()
+        reloadLocalVideos()
+        restorePersistedDownloads()
+
         do {
             guard let data = try PairingKeychain.load(Self.profileAccount) else { return }
             let saved = try JSONDecoder().decode(PairingPayload.self, from: data)
             guard saved.baseURL != nil else { throw BrowserError.invalidPairing }
-            useProfile(saved)
-        } catch { logFailure(error, operation: "restore pairing"); errorMessage = BrowserDiagnostics.failureMessage(error) }
+            activateProfile(saved)
+        } catch {
+            logFailure(error, operation: "restore pairing")
+            errorMessage = BrowserDiagnostics.failureMessage(error)
+        }
     }
 
+    // MARK: - Pairing & Connection
+
     @discardableResult
-    func connect() async -> Bool {
+    func connect(with codeOverride: String? = nil) async -> Bool {
         guard !isConnecting else { return false }
+        let input = (codeOverride ?? payloadText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else {
+            pairingErrorMessage = "请先扫描二维码或粘贴配对码。"
+            return false
+        }
         isConnecting = true
         heartbeatTask?.cancel()
+        pairingErrorMessage = nil
         errorMessage = nil
         defer { isConnecting = false }
+
         do {
-            let decoded = try PairingPayload.decode(payloadText)
-            let connected: PairingPayload
-            if decoded.version == 2 {
-                let body = try JSONEncoder().encode(deviceClaim())
-                let (data, endpoint) = try await read(decoded, url: { $0.url(pathComponents: ["__nearview_pair"]) }, method: "POST", body: body)
-                connected = try JSONDecoder().decode(PairingPayload.self, from: data)
-                guard connected.baseURL != nil, connected.version == 2,
-                      connected.serviceID == endpoint.serviceID, connected.pathPrefix == endpoint.pathPrefix,
-                      connected.certificateSHA256 == endpoint.certificateSHA256,
-                      connected.host == endpoint.host, connected.port == endpoint.port,
-                      !connected.rootName.isEmpty, connected.rootName.utf8.count <= 1_024 else { throw BrowserError.invalidResponse }
-            } else { connected = decoded }
+            let decoded = try PairingPayload.decode(input)
+            let body = try JSONEncoder().encode(deviceClaim())
+            let (data, endpoint) = try await requestRemote(
+                decoded,
+                url: { $0.url(pathComponents: ["__nearview_pair"]) },
+                method: "POST",
+                body: body
+            )
+            let connected = try JSONDecoder().decode(PairingPayload.self, from: data)
+            guard connected.baseURL != nil,
+                  connected.serviceID == endpoint.serviceID,
+                  connected.pathPrefix == endpoint.pathPrefix,
+                  connected.certificateSHA256 == endpoint.certificateSHA256,
+                  connected.host == endpoint.host,
+                  connected.port == endpoint.port,
+                  !connected.rootName.isEmpty,
+                  connected.rootName.utf8.count <= 1_024 else {
+                throw BrowserError.invalidResponse
+            }
             try Task.checkCancellation()
             try PairingKeychain.save(JSONEncoder().encode(connected), account: Self.profileAccount)
-            useProfile(connected)
+            activateProfile(connected)
             return true
         } catch {
             logFailure(error, operation: "pairing")
-            errorMessage = BrowserDiagnostics.failureMessage(error)
+            pairingErrorMessage = BrowserDiagnostics.failureMessage(error)
             if payload != nil { startHeartbeat() }
             return false
         }
     }
 
-    private func useProfile(_ connected: PairingPayload) {
+    func unpairCurrentMac() {
+        connectionID = UUID()
+        heartbeatTask?.cancel()
+        directoryTask?.cancel()
+        if let current = currentPlayingItem, case .remote = current {
+            closePlayer()
+        }
+        cancelAllActiveDownloadsOnUnpair()
+        sessionPool.invalidate()
+        payload = nil
+        hasPairing = false
+        isConnected = false
+        isLoadingDirectory = false
+        entries = []
+        breadcrumbs = []
+        rootName = "近映"
+        status = "未配对"
+        errorMessage = nil
+        try? PairingKeychain.delete(Self.profileAccount)
+    }
+
+    private func activateProfile(_ connected: PairingPayload) {
         connectionID = UUID()
         directoryTask?.cancel()
         heartbeatTask?.cancel()
-        closePlayer()
         payload = connected
         payloadText = ""
+        pairingErrorMessage = nil
         rootName = connected.rootName
         hasPairing = true
         breadcrumbs = []
-        showingLocalVideos = false
         entries = []
+        lastServerRevision = 0
         loadDirectory()
         startHeartbeat()
+        pumpDownloadQueue()
     }
 
-    private func read(_ candidate: PairingPayload, url: (PairingPayload) -> URL?, method: String = "GET", body: Data? = nil,
-                      maximumBytes: Int = 4_096) async throws -> (Data, PairingPayload) {
-        do { return (try await fetch(candidate, url: url(candidate), method: method, body: body, maximumBytes: maximumBytes), candidate) }
-        catch {
-            guard (error as NSError).domain == NSURLErrorDomain, !Task.isCancelled, candidate.version == 2,
-                  let discovered = await PeerDiscovery().resolve(candidate) else { throw error }
+    private func requestRemote(
+        _ candidate: PairingPayload,
+        url: (PairingPayload) -> URL?,
+        method: String = "GET",
+        body: Data? = nil,
+        maximumBytes: Int = 16_384
+    ) async throws -> (Data, PairingPayload) {
+        do {
+            return (try await performHTTP(candidate, url: url(candidate), method: method, body: body, maximumBytes: maximumBytes), candidate)
+        } catch {
+            guard (error as NSError).domain == NSURLErrorDomain,
+                  !Task.isCancelled,
+                  let discovered = await PeerDiscovery().resolve(candidate) else {
+                throw error
+            }
             try Task.checkCancellation()
-            return (try await fetch(discovered, url: url(discovered), method: method, body: body, maximumBytes: maximumBytes), discovered)
+            let data = try await performHTTP(discovered, url: url(discovered), method: method, body: body, maximumBytes: maximumBytes)
+            return (data, discovered)
         }
     }
 
-    private func fetch(_ candidate: PairingPayload, url: URL?, method: String, body: Data?, maximumBytes: Int) async throws -> Data {
+    private func performHTTP(
+        _ candidate: PairingPayload,
+        url: URL?,
+        method: String,
+        body: Data?,
+        maximumBytes: Int
+    ) async throws -> Data {
         guard let url else { throw BrowserError.invalidPairing }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 20
-        config.urlCache = nil
-        config.connectionProxyDictionary = [:]
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: config,
-                                 delegate: PinnedSessionDelegate(pin: candidate.certificateSHA256, origin: url, pinsPublicKey: candidate.version == 2), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        let session = sessionPool.session(for: candidate)
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.httpBody = body
-        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        request.setValue("Basic \(Data("\(candidate.username):\(candidate.credential)".utf8).base64EncodedString())", forHTTPHeaderField: "Authorization")
+        if body != nil {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        request.setValue(candidate.basicAuthorizationHeader, forHTTPHeaderField: "Authorization")
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse else { throw BrowserError.invalidResponse }
-        guard http.statusCode == 200 else { throw BrowserError.http(http.statusCode) }
-        guard response.expectedContentLength <= maximumBytes else { throw BrowserError.listingTooLarge }
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < maximumBytes else { throw BrowserError.listingTooLarge }
-            data.append(byte)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw BrowserError.invalidResponse
+        }
+        guard http.statusCode == 200 else {
+            throw BrowserError.http(http.statusCode)
+        }
+        guard data.count <= maximumBytes else {
+            throw BrowserError.listingTooLarge
         }
         try Task.checkCancellation()
         return data
     }
 
-    func open(_ entry: DirectoryEntry) {
-        if showingLocalVideos {
-            openLocal(entry)
-            return
-        }
-        guard let payload,
-              payload.url(pathComponents: breadcrumbs + [entry.name]) != nil else {
-            errorMessage = BrowserError.invalidPath.localizedDescription
-            logFailure(BrowserError.invalidPath, operation: "open shared video")
-            return
-        }
-        closePlayer()
-        errorMessage = nil
-        if !isDownloading { downloadMessage = nil }
+    // MARK: - Directory Navigation
+
+    func openSharedEntry(_ entry: DirectoryEntry) {
         if entry.isDirectory {
+            sharedSearchText = ""
             breadcrumbs.append(entry.name)
             loadDirectory()
         } else {
-            selectedFile = entry.name
-            openVLCPlayer()
+            let videoEntries = entries.filter { !$0.isDirectory }
+            let items = videoEntries.map {
+                PlayerPlaylistItem.remote(pathComponents: breadcrumbs + [$0.name], name: $0.name)
+            }
+            let targetIndex = videoEntries.firstIndex(of: entry) ?? 0
+            presentPlaylist(items, startAt: targetIndex)
         }
     }
 
-    func go(to depth: Int) {
+    func navigateToBreadcrumb(depth: Int) {
         guard depth >= 0, depth <= breadcrumbs.count else { return }
-        closePlayer()
-        if showingLocalVideos {
-            breadcrumbs = []
-            loadLocalVideos()
+        guard depth != breadcrumbs.count else {
+            loadDirectory()
             return
         }
+        sharedSearchText = ""
         breadcrumbs = Array(breadcrumbs.prefix(depth))
         loadDirectory()
     }
 
-    private func closePlayer() {
-        if selectedFile != nil { logger.notice("Closing selected player") }
-        playbackID = UUID()
-        vlcPlayback?.stop()
-        vlcPlayback = nil
-        transferRate = 0
-        selectedFile = nil
+    func refreshCurrentDirectory() async {
+        guard let candidate = payload else { return }
+        let id = connectionID
+        do {
+            try await pollStatusOnce(candidate, id: id)
+        } catch {}
+        loadDirectory()
     }
 
-    private func loadDirectory() {
+    func loadDirectory() {
         directoryTask?.cancel()
         let path = breadcrumbs
         let id = connectionID
         let requestID = UUID()
         directoryRequestID = requestID
-        entries = []
+
         guard let candidate = payload else {
-            isLoading = false
-            status = "未连接"
+            isLoadingDirectory = false
+            isConnected = false
+            status = "未配对"
             return
         }
         directoryNeedsRetry = false
-        isLoading = true
-        status = "正在读取目录…"
+        isLoadingDirectory = true
         errorMessage = nil
+
         directoryTask = Task {
             defer {
-                if !Task.isCancelled, connectionID == id, directoryRequestID == requestID, !showingLocalVideos {
-                    isLoading = false
+                if !Task.isCancelled, connectionID == id, directoryRequestID == requestID {
+                    isLoadingDirectory = false
                 }
             }
             do {
                 let (allEntries, endpoint) = try await VideoCatalog.loadDirectory(
-                    version: candidate.version, key: VideoCatalog.key(for: candidate), path: path, profile: candidate
+                    path: path,
+                    profile: candidate
                 ) { profile, offset in
                     do {
-                        return try await self.read(profile, url: { VideoCatalog.url(payload: $0, components: path, offset: offset) },
-                                                   maximumBytes: VideoCatalog.maximumBytes + 28)
+                        return try await self.requestRemote(
+                            profile,
+                            url: { VideoCatalog.url(payload: $0, components: path, offset: offset) },
+                            maximumBytes: VideoCatalog.maximumBytes
+                        )
                     } catch BrowserError.http(404) where offset > 0 {
                         throw VideoCatalog.DirectoryReadFailure.changed
                     }
                 }
                 try Task.checkCancellation()
-                guard connectionID == id, directoryRequestID == requestID, !showingLocalVideos else { return }
+                guard connectionID == id, directoryRequestID == requestID else { return }
                 try rememberEndpoint(endpoint, replacing: candidate)
                 entries = allEntries.sorted { lhs, rhs in
                     if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
                     return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
                 }
+                isConnected = true
                 status = "已连接"
+                errorMessage = nil
+                pumpDownloadQueue()
             } catch {
-                guard !Task.isCancelled, connectionID == id, directoryRequestID == requestID, !showingLocalVideos else { return }
-                if case BrowserError.http(401) = error { reject(candidate) }
-                else {
-                    status = "读取目录失败"
-                    directoryNeedsRetry = (error as NSError).domain == NSURLErrorDomain ||
-                        (error as? VideoCatalog.DirectoryReadFailure)?.shouldRetryDirectory == true
+                guard !Task.isCancelled, connectionID == id, directoryRequestID == requestID else { return }
+                if case BrowserError.http(401) = error {
+                    handleRevokedAuthorization(candidate)
+                } else if case VideoCatalog.DirectoryReadFailure.changed = error {
+                    loadDirectory()
+                } else {
+                    isConnected = false
+                    status = "等待 Mac 共享"
+                    directoryNeedsRetry = true
                     logFailure(error, operation: "directory listing")
                     errorMessage = BrowserDiagnostics.failureMessage(error)
                 }
@@ -330,355 +524,618 @@ private final class BrowserModel: ObservableObject {
         }
     }
 
-    private func refreshStatus(_ candidate: PairingPayload, id: UUID) async throws {
-        let (data, endpoint) = try await read(candidate, url: { $0.url(pathComponents: ["__nearview_status"]) })
+    private func pollStatusOnce(_ candidate: PairingPayload, id: UUID) async throws {
+        let (data, endpoint) = try await requestRemote(
+            candidate,
+            url: { $0.url(pathComponents: ["__nearview_status"]) }
+        )
         let server = try JSONDecoder().decode(SharedServerStatus.self, from: data)
-        guard !server.rootName.isEmpty, server.rootName.utf8.count <= 1_024 else { throw BrowserError.invalidResponse }
+        guard !server.rootName.isEmpty, server.rootName.utf8.count <= 1_024 else {
+            throw BrowserError.invalidResponse
+        }
         try Task.checkCancellation()
         guard connectionID == id else { return }
-        let changedRoot = rootName != server.rootName
-        try rememberEndpoint(endpoint.endpoint(host: endpoint.host, port: endpoint.port, rootName: server.rootName), replacing: candidate)
-        if changedRoot, !showingLocalVideos { go(to: 0) }
-        else if !showingLocalVideos, directoryNeedsRetry, !isLoading { loadDirectory() }
-        if status == "等待 Mac 开启共享" { status = "已连接"; errorMessage = nil }
+
+        let rootChanged = rootName != server.rootName
+        let revisionChanged = lastServerRevision != 0 && server.catalogRevision != lastServerRevision
+        lastServerRevision = server.catalogRevision
+
+        try rememberEndpoint(
+            endpoint.endpoint(host: endpoint.host, port: endpoint.port, rootName: server.rootName),
+            replacing: candidate
+        )
+        isConnected = true
+        status = "已连接"
+        errorMessage = nil
+
+        if rootChanged {
+            navigateToBreadcrumb(depth: 0)
+        } else if (directoryNeedsRetry || revisionChanged) && !isLoadingDirectory {
+            loadDirectory()
+        }
+        pumpDownloadQueue()
     }
 
     private func startHeartbeat() {
         heartbeatTask?.cancel()
-        guard payload?.version == 2 else { return }
+        guard payload != nil else { return }
         let id = connectionID
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled, let self, self.connectionID == id, let candidate = self.payload else { return }
-                do { try await self.refreshStatus(candidate, id: id) }
-                catch {
+                do {
+                    try await self.pollStatusOnce(candidate, id: id)
+                } catch {
                     guard !Task.isCancelled, self.connectionID == id else { return }
-                    if case BrowserError.http(401) = error { self.reject(candidate); return }
-                    self.logFailure(error, operation: "heartbeat")
-                    self.errorMessage = BrowserDiagnostics.failureMessage(error)
-                    if !self.isLoading { self.status = "等待 Mac 开启共享" }
+                    if case BrowserError.http(401) = error {
+                        self.handleRevokedAuthorization(candidate)
+                        return
+                    }
+                    self.isConnected = false
+                    if !self.isLoadingDirectory {
+                        self.status = "等待 Mac 共享"
+                    }
                 }
             }
         }
     }
 
-    private func reject(_ candidate: PairingPayload) {
+    private func handleRevokedAuthorization(_ candidate: PairingPayload) {
         guard matches(candidate) else { return }
-        let keepLocalVideos = showingLocalVideos
+        if let current = currentPlayingItem, case .remote = current {
+            closePlayer()
+        }
+        cancelAllActiveDownloadsOnUnpair()
         connectionID = UUID()
         heartbeatTask?.cancel()
         directoryTask?.cancel()
-        if !keepLocalVideos { closePlayer() }
+        sessionPool.invalidate()
         payload = nil
         hasPairing = false
-        isLoading = false
-        if keepLocalVideos { loadLocalVideos() }
-        else {
-            entries = []
-            breadcrumbs = []
-        }
-        rootName = "近映"
-        status = keepLocalVideos ? "本地视频" : "设备授权已失效"
-        errorMessage = keepLocalVideos ? nil : "Mac 已断开此设备或替换了配对。请扫描新的配对码。"
-        do { try PairingKeychain.delete(Self.profileAccount) }
-        catch { logFailure(error, operation: "clear revoked pairing"); errorMessage = "设备授权已失效；" + BrowserDiagnostics.failureMessage(error) }
-    }
-}
-
-extension BrowserModel {
-    func showVideos(local: Bool) {
-        guard showingLocalVideos != local else { return }
-        directoryRequestID = UUID()
-        directoryTask?.cancel()
-        closePlayer()
-        showingLocalVideos = local
+        isConnected = false
+        isLoadingDirectory = false
+        entries = []
         breadcrumbs = []
-        if local { loadLocalVideos() }
-        else { loadDirectory() }
+        rootName = "近映"
+        status = "授权已失效"
+        errorMessage = "Mac 已解除此设备配对或更换了设备，请重新扫描二维码。"
+        try? PairingKeychain.delete(Self.profileAccount)
     }
 
-    func downloadSelected() {
-        guard !showingLocalVideos, activeDownload == nil, let candidate = payload,
-              let file = selectedFile, let url = candidate.url(pathComponents: breadcrumbs + [file]) else { return }
-        let pathComponents = breadcrumbs + [file]
-        closePlayer()
+    // MARK: - Cinema Player Management
+
+    func openLocalVideo(_ item: LocalVideoItem) {
+        let items = filteredLocalVideos.map { PlayerPlaylistItem.local(item: $0) }
+        let index = filteredLocalVideos.firstIndex(of: item) ?? 0
+        if items.isEmpty {
+            presentPlaylist([.local(item: item)], startAt: 0)
+        } else {
+            presentPlaylist(items, startAt: index)
+        }
+    }
+
+    private func presentPlaylist(_ items: [PlayerPlaylistItem], startAt index: Int) {
+        guard !items.isEmpty, index >= 0, index < items.count else { return }
+        playlist = items
+        currentPlaylistIndex = index
+        isPresentingPlayer = true
+        startCurrentPlaylistItem()
+    }
+
+    func playPreviousInPlaylist() {
+        guard canPlayPrevious else { return }
+        currentPlaylistIndex -= 1
+        startCurrentPlaylistItem()
+    }
+
+    func playNextInPlaylist() {
+        guard canPlayNext else { return }
+        currentPlaylistIndex += 1
+        startCurrentPlaylistItem()
+    }
+
+    func retryCurrentPlayback() {
+        startCurrentPlaylistItem()
+    }
+
+    func closePlayer() {
+        playbackID = UUID()
+        activePlayback?.stop()
+        activePlayback = nil
+        playerErrorMessage = nil
+        transferRate = 0
+        isPresentingPlayer = false
+    }
+
+    func handleSceneBackground() {
+        // 切后台时仅暂停画面渲染（避免 iOS GPU 后台限制强杀进程），保留当前播放进度供回到前台继续观看
+        if let playback = activePlayback, playback.isPlaying {
+            playback.togglePlayback()
+        }
+    }
+
+    func handleSceneForeground() {
+        reloadLocalVideos()
+        if let candidate = payload {
+            let id = connectionID
+            Task { try? await pollStatusOnce(candidate, id: id) }
+        }
+        if suspendedDownloadsForBackground {
+            suspendedDownloadsForBackground = false
+            pumpDownloadQueue()
+        }
+    }
+
+    private func startCurrentPlaylistItem() {
+        guard let item = currentPlayingItem else { return }
         let id = UUID()
-        let temporaryURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(".nearview-\(id.uuidString).partial")
-        let downloader = PinnedRangeDownload(originURL: url, username: candidate.username,
-                                              credential: candidate.credential, pin: candidate.certificateSHA256,
-                                              pinsPublicKey: candidate.version == 2, fileURL: temporaryURL) { [weak self] written, total in
+        playbackID = id
+        transferRate = 0
+        playerErrorMessage = nil
+        activePlayback?.stop()
+        activePlayback = nil
+
+        let onError: @Sendable (Error) -> Void = { [weak self] error in
             Task { @MainActor [weak self] in
-                guard let self, self.activeDownload?.id == id else { return }
-                self.downloadBytesWritten = written
-                self.downloadBytesExpected = total
+                guard let self, self.playbackID == id else { return }
+                if let currentPayload = self.payload, PinnedVLCPlayback.requiresReauthorization(error) {
+                    self.handleRevokedAuthorization(currentPayload)
+                    return
+                }
+                self.logFailure(error, operation: "playback")
+                self.playerErrorMessage = BrowserDiagnostics.failureMessage(error)
             }
         }
-        let job = DownloadJob(id: id, name: file, candidate: candidate, url: url,
-                              pathComponents: pathComponents, temporaryURL: temporaryURL, downloader: downloader)
-        activeDownload = job
-        activeDownloader = downloader
-        isDownloading = true
-        downloadBytesWritten = 0
-        downloadBytesExpected = nil
-        downloadMessage = "正在下载到本地…"
-        job.task = Task { [weak self, weak job] in
-            do {
-                let total = try await downloader.run()
-                guard let self, let job, self.activeDownload?.id == job.id, !job.cancelled else {
-                    throw CancellationError()
-                }
-                let attributes = try FileManager.default.attributesOfItem(atPath: job.temporaryURL.path)
-                guard (attributes[.size] as? NSNumber)?.int64Value == total, total > 0 else {
-                    throw LocalVideoError.unavailable
-                }
-                let destination = try LocalVideoStore.destination(for: job.name)
-                try FileManager.default.moveItem(at: job.temporaryURL, to: destination)
-                self.downloadBytesWritten = total
-                self.downloadBytesExpected = total
-                self.activeDownload = nil
-                self.activeDownloader = nil
-                self.isDownloading = false
-                self.downloadMessage = "已保存到本地视频：\(destination.lastPathComponent)"
-                if self.showingLocalVideos { self.loadLocalVideos() }
-            } catch {
-                guard let self, let job, self.activeDownload?.id == job.id else { return }
-                self.activeDownload = nil
-                self.activeDownloader = nil
-                self.isDownloading = false
-                self.downloadMessage = job.cancelled
-                    ? "已取消下载"
-                    : BrowserDiagnostics.failureMessage(error)
-                if !job.cancelled { self.logFailure(error, operation: "download") }
-                if case PinnedDownloadError.httpStatus(401) = error { self.reject(job.candidate) }
+
+        let onRate: @Sendable (Double) -> Void = { [weak self] rate in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackID == id else { return }
+                self.transferRate = rate
             }
         }
-    }
 
-    func pauseDownload() {
-        guard let job = activeDownload, !job.paused else { return }
-        job.paused = true
-        job.downloader.pause()
-        downloadMessage = "下载已暂停"
-    }
-
-    func resumeDownload() {
-        guard let job = activeDownload, job.paused else { return }
-        job.paused = false
-        job.downloader.resume()
-        downloadMessage = "正在下载到本地…"
-    }
-
-    func cancelDownload() {
-        guard let job = activeDownload else { return }
-        job.cancelled = true
-        job.downloader.cancel()
-        downloadMessage = "正在取消下载…"
-    }
-
-    func continueCachingPlayback() {
-        guard let job = activeDownload else { return }
-        pauseDownload()
-        closePlayer()
-        showingLocalVideos = false
-        breadcrumbs = Array(job.pathComponents.dropLast())
-        selectedFile = job.name
-        errorMessage = nil
-        loadDirectory()
-        openVLCPlayer(job.url, candidate: job.candidate)
-    }
-
-    func deleteLocal(_ entry: DirectoryEntry) {
-        guard showingLocalVideos else { return }
-        if selectedFile == entry.name { closePlayer() }
         do {
-            try LocalVideoStore.remove(named: entry.name)
-            loadLocalVideos()
+            let playback: PinnedVLCPlayback
+            switch item {
+            case .remote(let pathComponents, let name):
+                guard let candidate = payload else {
+                    throw BrowserError.invalidPairing
+                }
+                playback = try PinnedVLCPlayback(
+                    pathComponents: pathComponents,
+                    filename: name,
+                    payload: candidate,
+                    onError: onError,
+                    onTransferRate: onRate,
+                    onEndpointUpdated: { [weak self] updated in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            try? self.rememberEndpoint(updated, replacing: candidate)
+                        }
+                    }
+                )
+            case .local(let localItem):
+                let verifiedURL = try LocalVideoStore.fileURL(named: localItem.name)
+                playback = PinnedVLCPlayback(
+                    localURL: verifiedURL,
+                    filename: localItem.name,
+                    onError: onError
+                )
+            }
+
+            activePlayback = playback
+            Task {
+                do {
+                    try await playback.start()
+                    guard playbackID == id else { playback.stop(); return }
+                } catch {
+                    guard playbackID == id, !(error is CancellationError) else { return }
+                    if let currentPayload = self.payload, PinnedVLCPlayback.requiresReauthorization(error) {
+                        self.handleRevokedAuthorization(currentPayload)
+                        return
+                    }
+                    logFailure(error, operation: "start playback")
+                    playerErrorMessage = BrowserDiagnostics.failureMessage(error)
+                }
+            }
+        } catch {
+            logFailure(error, operation: "prepare playback")
+            playerErrorMessage = BrowserDiagnostics.failureMessage(error)
+        }
+    }
+
+    // MARK: - Local Videos & Persistent Download Queue
+
+    func reloadLocalVideos() {
+        do {
+            localVideos = try LocalVideoStore.items()
+        } catch {
+            localVideos = []
+            logFailure(error, operation: "list local videos")
+        }
+    }
+
+    func deleteLocalVideo(_ item: LocalVideoItem) {
+        if let current = currentPlayingItem, case .local(let active) = current, active.id == item.id {
+            closePlayer()
+        }
+        do {
+            try LocalVideoStore.remove(named: item.name)
+            reloadLocalVideos()
         } catch {
             logFailure(error, operation: "delete local video")
             errorMessage = BrowserDiagnostics.failureMessage(error)
         }
     }
 
-    func stopPlaybackForBackground() {
-        closePlayer()
+    func downloadTask(forPath pathComponents: [String]) -> DownloadTaskRecord? {
+        let key = pathComponents.joined(separator: "/")
+        return downloadTasks.first { $0.relativeKey == key }
     }
-}
 
-private extension BrowserModel {
-    func openVLCPlayer() {
-        guard let candidate = payload, let file = selectedFile,
-              let url = candidate.url(pathComponents: breadcrumbs + [file]) else {
-            errorMessage = BrowserError.invalidPath.localizedDescription
-            status = "播放失败"
-            logFailure(BrowserError.invalidPath, operation: "open video")
+    func enqueueDownload(name: String, pathComponents: [String], knownSize: UInt64? = nil) {
+        guard payload != nil else { return }
+        let key = pathComponents.joined(separator: "/")
+        if let existingIndex = downloadTasks.firstIndex(where: { $0.relativeKey == key }) {
+            let state = downloadTasks[existingIndex].state
+            if state == .paused || state == .failed {
+                resumeDownload(id: downloadTasks[existingIndex].id)
+            }
             return
         }
-        openVLCPlayer(url, candidate: candidate)
+
+        if let knownSize, let available = LocalVideoStore.availableDiskBytes(),
+           Int64(clamping: knownSize) + 64 * 1_024 * 1_024 > available {
+            errorMessage = PinnedDownloadError.insufficientDiskSpace.localizedDescription
+            return
+        }
+
+        let record = DownloadTaskRecord(
+            id: UUID(),
+            name: name,
+            pathComponents: pathComponents,
+            bytesWritten: 0,
+            expectedBytes: knownSize.map { Int64(clamping: $0) },
+            bytesPerSecond: 0,
+            state: .queued,
+            validator: nil,
+            errorDescription: nil
+        )
+        downloadTasks.append(record)
+        persistDownloads()
+        pumpDownloadQueue()
     }
 
-    func openVLCPlayer(_ url: URL, candidate: PairingPayload?) {
-        let id = UUID()
-        playbackID = id
-        transferRate = 0
-        vlcPlayback?.stop()
-        vlcPlayback = nil
-        let onError: @Sendable (Error) -> Void = { [weak self] error in
-            Task { @MainActor [weak self] in
-                guard let self, self.playbackID == id else { return }
-                if let candidate, PinnedVLCPlayback.requiresReauthorization(error) {
-                    self.reject(candidate)
-                    return
-                }
-                self.logFailure(error, operation: candidate == nil ? "local VLC playback" : "VLC playback")
-                self.errorMessage = BrowserDiagnostics.failureMessage(error)
-                self.status = "播放失败"
-                self.vlcPlayback?.stop()
+    func enqueueCurrentPlayingRemoteVideo() {
+        guard let item = currentPlayingItem, case .remote(let pathComponents, let name) = item else { return }
+        enqueueDownload(name: name, pathComponents: pathComponents)
+    }
+
+    func pauseDownload(id: UUID) {
+        guard let index = downloadTasks.firstIndex(where: { $0.id == id }) else { return }
+        downloadTasks[index].state = .paused
+        downloadTasks[index].bytesPerSecond = 0
+        persistDownloads()
+
+        if runningDownloadID == id {
+            let downloader = runningDownloader
+            runningDownloadID = nil
+            runningDownloader = nil
+            runningDownloadSwiftTask = nil
+            downloader?.suspend()
+            pumpDownloadQueue()
+        }
+    }
+
+    func resumeDownload(id: UUID) {
+        guard let index = downloadTasks.firstIndex(where: { $0.id == id }) else { return }
+        downloadTasks[index].state = .queued
+        downloadTasks[index].errorDescription = nil
+        persistDownloads()
+        pumpDownloadQueue()
+    }
+
+    func cancelDownload(id: UUID) {
+        guard let index = downloadTasks.firstIndex(where: { $0.id == id }) else { return }
+        let removed = downloadTasks.remove(at: index)
+        persistDownloads()
+
+        if runningDownloadID == id {
+            let downloader = runningDownloader
+            runningDownloadID = nil
+            runningDownloader = nil
+            runningDownloadSwiftTask = nil
+            downloader?.cancelAndRemovePart()
+            pumpDownloadQueue()
+        } else if let partURL = try? partFileURL(for: removed.id) {
+            try? FileManager.default.removeItem(at: partURL)
+        }
+    }
+
+    private func cancelAllActiveDownloadsOnUnpair() {
+        let downloader = runningDownloader
+        runningDownloadID = nil
+        runningDownloader = nil
+        runningDownloadSwiftTask?.cancel()
+        runningDownloadSwiftTask = nil
+        downloader?.cancelAndRemovePart()
+        for task in downloadTasks {
+            if let url = try? partFileURL(for: task.id) {
+                try? FileManager.default.removeItem(at: url)
             }
         }
-        let onTransferRate: @Sendable (Double) -> Void = { [weak self] rate in
-            Task { @MainActor [weak self] in
-                guard let self, self.playbackID == id else { return }
-                self.transferRate = rate
-            }
+        downloadTasks.removeAll()
+        persistDownloads()
+        endBackgroundDownloadAssertion()
+    }
+
+    private func pumpDownloadQueue() {
+        guard runningDownloadID == nil, let candidate = payload else {
+            if runningDownloadID == nil { endBackgroundDownloadAssertion() }
+            return
         }
+        guard let nextIndex = downloadTasks.firstIndex(where: { $0.state == .queued }) else {
+            endBackgroundDownloadAssertion()
+            return
+        }
+
+        let taskID = downloadTasks[nextIndex].id
+        downloadTasks[nextIndex].state = .downloading
+        downloadTasks[nextIndex].errorDescription = nil
+        runningDownloadID = taskID
+        persistDownloads()
+        beginBackgroundDownloadAssertion()
+
+        let recordSnapshot = downloadTasks[nextIndex]
+        runningDownloadSwiftTask = Task { [weak self] in
+            await self?.runSingleDownload(record: recordSnapshot, initialPayload: candidate)
+        }
+    }
+
+    private func runSingleDownload(record: DownloadTaskRecord, initialPayload: PairingPayload) async {
         do {
-            let playback: PinnedVLCPlayback
-            if let candidate {
-                playback = try PinnedVLCPlayback(originURL: url, filename: selectedFile ?? url.lastPathComponent,
-                                                 payload: candidate, onError: onError,
-                                                 onTransferRate: onTransferRate)
-            } else {
-                playback = PinnedVLCPlayback(localURL: url, onError: onError, onTransferRate: onTransferRate)
+            let stagingDir = try LocalVideoStore.downloadsStagingDirectory()
+            let partURL = stagingDir.appendingPathComponent("\(record.id.uuidString).part")
+
+            // 先确认连通性，如 Mac IP 变化则通过 Bonjour 自动刷新
+            var activePayload = payload ?? initialPayload
+            if activePayload.url(pathComponents: record.pathComponents) == nil {
+                throw BrowserError.invalidPath
             }
-            vlcPlayback = playback
-            status = "正在加载视频…"
-            Task {
-                do {
-                    try await playback.start()
-                    guard playbackID == id else { playback.stop(); return }
-                    status = playback.status
-                } catch {
-                    guard playbackID == id else { playback.stop(); return }
-                    logFailure(error, operation: candidate == nil ? "start local VLC playback" : "start VLC playback")
-                    errorMessage = BrowserDiagnostics.failureMessage(error)
-                    status = "播放失败"
-                    playback.stop()
+            if !isConnected, let discovered = await PeerDiscovery().resolve(activePayload) {
+                try? rememberEndpoint(discovered, replacing: activePayload)
+                activePayload = discovered
+            }
+            guard let originURL = activePayload.url(pathComponents: record.pathComponents) else {
+                throw BrowserError.invalidPath
+            }
+
+            let downloader = PinnedRangeDownload(
+                originURL: originURL,
+                payload: activePayload,
+                partFileURL: partURL,
+                initialValidator: record.validator,
+                expectedLength: record.expectedBytes
+            ) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let idx = self.downloadTasks.firstIndex(where: { $0.id == record.id }),
+                          self.downloadTasks[idx].state == .downloading else { return }
+                    if let avail = LocalVideoStore.availableDiskBytes(),
+                       progress.expectedBytes - progress.bytesWritten + 32 * 1_024 * 1_024 > avail {
+                        self.runningDownloader?.suspend()
+                        self.downloadTasks[idx].state = .failed
+                        self.downloadTasks[idx].bytesPerSecond = 0
+                        self.downloadTasks[idx].errorDescription = PinnedDownloadError.insufficientDiskSpace.localizedDescription
+                        self.runningDownloadID = nil
+                        self.runningDownloader = nil
+                        self.persistDownloads()
+                        return
+                    }
+                    self.downloadTasks[idx].bytesWritten = progress.bytesWritten
+                    self.downloadTasks[idx].expectedBytes = progress.expectedBytes
+                    self.downloadTasks[idx].bytesPerSecond = progress.bytesPerSecond
+                    self.downloadTasks[idx].validator = progress.validator
                 }
             }
-        } catch {
-            logFailure(error, operation: candidate == nil ? "create local VLC player" : "create VLC player")
-            errorMessage = BrowserDiagnostics.failureMessage(error)
-            status = "播放失败"
-        }
-    }
 
-    func loadLocalVideos() {
-        do {
-            entries = try LocalVideoStore.entries().sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            status = "本地视频"
-            errorMessage = nil
-        } catch {
-            entries = []
-            status = "读取本地目录失败"
-            logFailure(error, operation: "list local videos")
-            errorMessage = BrowserDiagnostics.failureMessage(error)
-        }
-        isLoading = false
-    }
+            guard runningDownloadID == record.id else { return }
+            runningDownloader = downloader
 
-    func openLocal(_ entry: DirectoryEntry) {
-        guard !entry.isDirectory else { return }
-        let url: URL
-        do { url = try LocalVideoStore.fileURL(named: entry.name) }
-        catch {
-            logFailure(error, operation: "open local video")
-            errorMessage = BrowserDiagnostics.failureMessage(error)
-            return
-        }
-        closePlayer()
-        errorMessage = nil
-        downloadMessage = nil
-        selectedFile = entry.name
-        openVLCPlayer(url, candidate: nil)
-    }
-
-}
-extension BrowserModel {
-    func retry() {
-        errorMessage = nil
-        if showingLocalVideos {
-            guard let file = selectedFile else { loadLocalVideos(); return }
-            do {
-                let url = try LocalVideoStore.fileURL(named: file)
-                closePlayer()
-                selectedFile = file
-                openVLCPlayer(url, candidate: nil)
-            } catch {
-                logFailure(error, operation: "retry local video")
-                errorMessage = BrowserDiagnostics.failureMessage(error)
+            let finalSize = try await downloader.run()
+            guard runningDownloadID == record.id,
+                  let idx = downloadTasks.firstIndex(where: { $0.id == record.id }) else {
+                return
             }
-            return
+
+            let attrs = try FileManager.default.attributesOfItem(atPath: partURL.path)
+            guard (attrs[.size] as? NSNumber)?.int64Value == finalSize, finalSize > 0 else {
+                throw LocalVideoError.unavailable
+            }
+            let destination = try LocalVideoStore.destination(for: record.name)
+            try FileManager.default.moveItem(at: partURL, to: destination)
+
+            downloadTasks.remove(at: idx)
+            runningDownloadID = nil
+            runningDownloader = nil
+            runningDownloadSwiftTask = nil
+            persistDownloads()
+            reloadLocalVideos()
+            pumpDownloadQueue()
+        } catch is CancellationError {
+            if runningDownloadID == record.id {
+                runningDownloadID = nil
+                runningDownloader = nil
+                runningDownloadSwiftTask = nil
+            }
+            persistDownloads()
+            pumpDownloadQueue()
+        } catch {
+            guard runningDownloadID == record.id else { return }
+            runningDownloadID = nil
+            runningDownloader = nil
+            runningDownloadSwiftTask = nil
+
+            if case PinnedDownloadError.httpStatus(401) = error {
+                handleRevokedAuthorization(initialPayload)
+                return
+            }
+
+            if let idx = downloadTasks.firstIndex(where: { $0.id == record.id }) {
+                downloadTasks[idx].state = .failed
+                downloadTasks[idx].bytesPerSecond = 0
+                downloadTasks[idx].errorDescription = BrowserDiagnostics.failureMessage(error)
+                // 从磁盘实际已写入字节校准断点进度，确保下次点继续无缝续传
+                if let partURL = try? partFileURL(for: record.id),
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
+                   let diskBytes = (attrs[.size] as? NSNumber)?.int64Value {
+                    downloadTasks[idx].bytesWritten = diskBytes
+                }
+            }
+            logFailure(error, operation: "download")
+            persistDownloads()
+            pumpDownloadQueue()
         }
-        guard let file = selectedFile, let candidate = payload else { loadDirectory(); return }
-        let id = connectionID
-        Task {
-            do {
-                if candidate.version == 2 { try await refreshStatus(candidate, id: id) }
-                guard connectionID == id, selectedFile == file else { return }
-                openVLCPlayer()
-            } catch {
-                guard connectionID == id else { return }
-                if case BrowserError.http(401) = error { reject(candidate) }
-                else { logFailure(error, operation: "retry"); errorMessage = BrowserDiagnostics.failureMessage(error); status = "连接失败" }
+    }
+
+    private func beginBackgroundDownloadAssertion() {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "NearviewVideoDownload") { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // 后台时间即将耗尽：优雅挂起保存 .part 断点，回到前台后自动续传
+                if let activeID = self.runningDownloadID,
+                   let idx = self.downloadTasks.firstIndex(where: { $0.id == activeID }) {
+                    self.suspendedDownloadsForBackground = true
+                    self.downloadTasks[idx].state = .queued
+                    self.downloadTasks[idx].bytesPerSecond = 0
+                    let downloader = self.runningDownloader
+                    self.runningDownloadID = nil
+                    self.runningDownloader = nil
+                    self.runningDownloadSwiftTask = nil
+                    downloader?.suspend()
+                    self.persistDownloads()
+                }
+                self.endBackgroundDownloadAssertion()
             }
         }
     }
-}
 
-private extension BrowserModel {
-    func logFailure(_ error: Error, operation: String) {
+    private func endBackgroundDownloadAssertion() {
+        guard backgroundTaskID != .invalid else { return }
+        let id = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    private func partFileURL(for id: UUID) throws -> URL {
+        try LocalVideoStore.downloadsStagingDirectory().appendingPathComponent("\(id.uuidString).part")
+    }
+
+    private func downloadsMetadataURL() throws -> URL {
+        try LocalVideoStore.downloadsStagingDirectory().appendingPathComponent("queue-v1.json")
+    }
+
+    private func persistDownloads() {
+        guard let url = try? downloadsMetadataURL(),
+              let data = try? JSONEncoder().encode(downloadTasks) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private func restorePersistedDownloads() {
+        guard let stagingDir = try? LocalVideoStore.downloadsStagingDirectory() else { return }
+        let metaURL = stagingDir.appendingPathComponent("queue-v1.json")
+        let decoded = (try? Data(contentsOf: metaURL)).flatMap {
+            try? JSONDecoder().decode([DownloadTaskRecord].self, from: $0)
+        } ?? []
+
+        var restored: [DownloadTaskRecord] = []
+        var validIDs = Set<String>()
+        for var item in decoded {
+            let partURL = stagingDir.appendingPathComponent("\(item.id.uuidString).part")
+            let diskSize = ((try? FileManager.default.attributesOfItem(atPath: partURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            item.bytesWritten = diskSize
+            item.bytesPerSecond = 0
+            if item.state == .downloading {
+                item.state = .queued
+            }
+            restored.append(item)
+            validIDs.insert(item.id.uuidString)
+        }
+        downloadTasks = restored
+
+        // 清理孤立的 .part 文件
+        let files = (try? FileManager.default.contentsOfDirectory(at: stagingDir, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "part" {
+            let stem = file.deletingPathExtension().lastPathComponent
+            if !validIDs.contains(stem) {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
+    // MARK: - Telemetry & Helpers
+
+    private func logFailure(_ error: Error, operation: String) {
         let value = error as NSError
         logger.error("\(operation, privacy: .public) failed: \(value.domain, privacy: .public) (\(value.code)) \(value.localizedDescription, privacy: .private)")
-        // shortcut: reports need a paired, reachable Mac; add a durable queue for offline delivery.
         guard let candidate = payload,
               let body = try? JSONEncoder().encode(DeviceDiagnosticReport(
-                eventID: UUID(), operation: operation, errorDomain: value.domain, errorCode: value.code,
-                message: String(value.localizedDescription.prefix(256)))) else { return }
+                  eventID: UUID(),
+                  operation: operation,
+                  errorDomain: value.domain,
+                  errorCode: value.code,
+                  message: String(value.localizedDescription.prefix(256))
+              )) else { return }
         Task { [weak self] in
             guard let self, self.matches(candidate) else { return }
             do {
-                let (_, endpoint) = try await self.read(candidate,
-                    url: { $0.url(pathComponents: ["__nearview_telemetry"]) }, method: "POST", body: body,
-                    maximumBytes: 1)
+                let (_, endpoint) = try await self.requestRemote(
+                    candidate,
+                    url: { $0.url(pathComponents: ["__nearview_telemetry"]) },
+                    method: "POST",
+                    body: body,
+                    maximumBytes: 64
+                )
                 try self.rememberEndpoint(endpoint, replacing: candidate)
             } catch {}
         }
     }
 
-    func deviceClaim() throws -> PairingClaim {
+    private func deviceClaim() throws -> PairingClaim {
         let identity: PairingClaim
         if let data = try PairingKeychain.load("ios-phone-v1") {
             identity = try JSONDecoder().decode(PairingClaim.self, from: data)
-            guard UUID(uuidString: identity.deviceID) != nil, PairingSecrets.validHex(identity.deviceSecret, bytes: 32) else {
+            guard UUID(uuidString: identity.deviceID) != nil,
+                  PairingSecrets.validHex(identity.deviceSecret, bytes: 32) else {
                 throw BrowserError.invalidPairing
             }
         } else {
-            identity = PairingClaim(deviceID: UUID().uuidString, deviceName: "iPhone", deviceSecret: try PairingSecrets.randomHex(bytes: 32))
+            identity = PairingClaim(
+                deviceID: UUID().uuidString,
+                deviceName: "iPhone",
+                deviceSecret: try PairingSecrets.randomHex(bytes: 32)
+            )
             try PairingKeychain.save(JSONEncoder().encode(identity), account: "ios-phone-v1")
         }
-        var name = UIDevice.current.name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
-        while String(String.UnicodeScalarView(name)).utf8.count > 160 { name.removeLast() }
-        let label = String(String.UnicodeScalarView(name)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return PairingClaim(deviceID: identity.deviceID, deviceName: label.isEmpty ? "iPhone" : label, deviceSecret: identity.deviceSecret)
+        var scalars = UIDevice.current.name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        while String(String.UnicodeScalarView(scalars)).utf8.count > 160 { scalars.removeLast() }
+        let label = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return PairingClaim(
+            deviceID: identity.deviceID,
+            deviceName: label.isEmpty ? "iPhone" : label,
+            deviceSecret: identity.deviceSecret
+        )
     }
 
-    func matches(_ candidate: PairingPayload) -> Bool {
-        payload?.serviceID == candidate.serviceID && payload?.username == candidate.username && payload?.credential == candidate.credential
+    private func matches(_ candidate: PairingPayload) -> Bool {
+        payload?.serviceID == candidate.serviceID &&
+            payload?.username == candidate.username &&
+            payload?.credential == candidate.credential
     }
 
-    func rememberEndpoint(_ updated: PairingPayload, replacing candidate: PairingPayload) throws {
+    private func rememberEndpoint(_ updated: PairingPayload, replacing candidate: PairingPayload) throws {
         guard matches(candidate), payload != updated else { return }
         try PairingKeychain.save(JSONEncoder().encode(updated), account: Self.profileAccount)
         payload = updated
@@ -686,229 +1143,825 @@ private extension BrowserModel {
     }
 }
 
+// MARK: - App & Modern Views
+
 @main
 struct BrowserApp: App {
     var body: some Scene {
-        WindowGroup { BrowserView() }
+        WindowGroup {
+            MainTabContainerView()
+        }
     }
 }
 
-private struct BrowserView: View {
+private struct MainTabContainerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = BrowserModel()
-    @State private var showPairing = false
-    @State private var showScanner = false
-    @State private var scannerError: String?
-    @State private var showFullscreen = false
+    @State private var showPairingSheet = false
+
+    private let brandTint = Color(red: 0.16, green: 0.48, blue: 0.36)
+
+    var body: some View {
+        TabView(selection: $model.activeTab) {
+            SharedLibraryTabView(model: model, showPairingSheet: $showPairingSheet)
+                .tabItem {
+                    Label("共享媒体", systemImage: "play.tv")
+                }
+                .tag(AppTab.shared)
+
+            LocalLibraryTabView(model: model)
+                .tabItem {
+                    Label("本地视频", systemImage: "arrow.down.circle")
+                }
+                .badge(model.activeDownloadBadgeCount)
+                .tag(AppTab.local)
+        }
+        .tint(brandTint)
+        .task {
+            model.restore()
+            if !model.hasPairing && model.localVideos.isEmpty {
+                showPairingSheet = true
+            }
+        }
+        .sheet(isPresented: $showPairingSheet) {
+            PairingSheetView(model: model)
+        }
+        .fullScreenCover(isPresented: $model.isPresentingPlayer, onDismiss: {
+            model.closePlayer()
+        }) {
+            if let playback = model.activePlayback {
+                let currentRemotePath: [String]? = {
+                    if case .remote(let path, _) = model.currentPlayingItem { return path }
+                    return nil
+                }()
+                let currentDownloadTask = currentRemotePath.flatMap { model.downloadTask(forPath: $0) }
+                CinemaPlayerView(
+                    playback: playback,
+                    transferRate: model.transferRate,
+                    errorMessage: model.playerErrorMessage,
+                    canGoPrevious: model.canPlayPrevious,
+                    canGoNext: model.canPlayNext,
+                    isAlreadyDownloaded: model.localDownloadedNames.contains(playback.filename),
+                    isDownloadingCurrent: currentDownloadTask != nil,
+                    onPrevious: { model.playPreviousInPlaylist() },
+                    onNext: { model.playNextInPlaylist() },
+                    onDownload: { model.enqueueCurrentPlayingRemoteVideo() },
+                    onRetry: { model.retryCurrentPlayback() },
+                    onClose: { model.closePlayer() }
+                )
+            } else {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    VStack(spacing: 14) {
+                        if let error = model.playerErrorMessage {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.largeTitle)
+                                .foregroundStyle(.orange)
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                            HStack(spacing: 12) {
+                                Button("重试") { model.retryCurrentPlayback() }
+                                    .buttonStyle(.borderedProminent)
+                                Button("关闭") { model.closePlayer() }
+                                    .buttonStyle(.bordered)
+                                    .tint(.white)
+                            }
+                        } else {
+                            ProgressView()
+                                .tint(.white)
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                model.handleSceneBackground()
+            case .active:
+                model.handleSceneForeground()
+            default:
+                break
+            }
+        }
+    }
+}
+
+// MARK: - Tab 1: 共享媒体页
+
+private struct SharedLibraryTabView: View {
+    @ObservedObject var model: BrowserModel
+    @Binding var showPairingSheet: Bool
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Circle().fill(model.errorMessage == nil ? .green : .orange).frame(width: 8, height: 8)
-                    Text(model.status).font(.subheadline)
-                    Spacer()
-                    Button("重试", action: model.retry).disabled(model.isLoading)
-                    Button("配对", systemImage: "qrcode") { showPairing = true }
+            VStack(spacing: 0) {
+                if !model.breadcrumbs.isEmpty {
+                    breadcrumbBar
                 }
-                .padding(.horizontal)
-                Picker("视频目录", selection: Binding(get: { model.showingLocalVideos },
-                                                       set: { model.showVideos(local: $0) })) {
-                    Text("共享").tag(false)
-                    Text("本地").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                if let error = model.errorMessage {
-                    Text(error).font(.footnote).foregroundStyle(.red).padding(.horizontal)
-                }
-                if let file = model.selectedFile {
-                    HStack {
-                        Text(file).font(.headline).lineLimit(2)
+
+                if let error = model.errorMessage, model.hasPairing {
+                    HStack(spacing: 10) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
                         Spacer()
-                        Button("全屏横屏", systemImage: "arrow.up.left.and.arrow.down.right") {
-                            showFullscreen = true
+                        Button("重试") {
+                            model.loadDirectory()
                         }
-                        .disabled(!(model.vlcPlayback?.canControl ?? false))
-                        if !model.showingLocalVideos {
-                            Button("下载到本地", systemImage: "arrow.down.to.line") { model.downloadSelected() }
-                                .disabled(model.isDownloading)
-                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .padding(.horizontal)
-                    if let message = model.downloadMessage {
-                        Text(message).font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
-                    }
-                    if model.isDownloading { ProgressView("正在下载到本地… \(Int(model.downloadFraction * 100))%", value: model.downloadFraction).padding(.horizontal) }
-                    if let playback = model.vlcPlayback {
-                        VLCVideoSurface(playback: playback).frame(height: 240)
-                        VLCPlaybackControls(playback: playback).padding(.horizontal)
-                    }
-                    Text("接收速率 \(Int64(model.transferRate).formatted(.byteCount(style: .file, spellsOutZero: false)))/s")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .trailing).padding(.horizontal)
-                    Button("返回目录") { model.go(to: model.breadcrumbs.count) }.padding(.horizontal)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color(.secondarySystemGroupedBackground))
                 }
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        Button(model.showingLocalVideos ? "本地视频" : "根目录") { model.go(to: 0) }
-                        if !model.showingLocalVideos {
-                            ForEach(Array(model.breadcrumbs.enumerated()), id: \.offset) { index, crumb in
-                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
-                                Button(crumb) { model.go(to: index + 1) }
-                            }
-                        }
-                    }
-                    .font(.subheadline)
-                    .padding(.horizontal)
-                }
-                List {
-                    if let name = model.activeDownloadName {
-                        Section("正在下载") {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Label(name, systemImage: "arrow.down.circle")
-                                    .lineLimit(2)
-                                ProgressView(value: model.downloadFraction)
-                                Text("\(Int(model.downloadFraction * 100))% · \(model.downloadMessage ?? "正在下载到本地…")")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                HStack {
-                                    Button(model.activeDownloadPaused ? "继续下载" : "暂停下载") {
-                                        if model.activeDownloadPaused { model.resumeDownload() }
-                                        else { model.pauseDownload() }
-                                    }
-                                    Button("继续缓存播放") { model.continueCachingPlayback() }
-                                    Button("取消下载", role: .destructive) { model.cancelDownload() }
-                                }
-                                .font(.caption)
-                            }
-                        }
-                    } else if let message = model.downloadMessage {
-                        Section("下载") {
-                            Text(message).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    ForEach(model.entries) { entry in
-                        Button { model.open(entry) } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: entry.isDirectory ? "folder.fill" : "play.rectangle")
-                                    .foregroundStyle(.tint)
-                                Text(entry.name).foregroundStyle(.primary).lineLimit(2)
-                                Spacer()
-                                if !entry.isDirectory, let size = entry.size {
-                                    Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        .disabled(model.isLoading)
-                        .swipeActions(edge: .trailing) {
-                            if model.showingLocalVideos {
-                                Button("删除", systemImage: "trash", role: .destructive) { model.deleteLocal(entry) }
-                            }
-                        }
-                    }
-                }
-                .listStyle(.plain)
-                .overlay {
-                    if model.isLoading { ProgressView() }
-                    else if model.entries.isEmpty && model.errorMessage == nil && model.activeDownloadName == nil {
-                        ContentUnavailableView(model.showingLocalVideos ? "暂无本地视频" : "暂无视频",
-                                               systemImage: "play.rectangle")
-                    }
-                }
+
+                contentBody
             }
-            .padding(.top)
+            .navigationTitle(model.hasPairing ? model.currentFolderTitle : "共享媒体")
+            .navigationBarTitleDisplayMode(.large)
+            .searchable(
+                text: $model.sharedSearchText,
+                placement: .navigationBarDrawer(displayMode: .automatic),
+                prompt: "搜索当前文件夹中的视频"
+            )
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("<") {
-                        let depth = model.selectedFile == nil ? max(0, model.breadcrumbs.count - 1) : model.breadcrumbs.count
-                        model.go(to: depth)
+                if !model.breadcrumbs.isEmpty {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            model.navigateToBreadcrumb(depth: max(0, model.breadcrumbs.count - 1))
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.left")
+                                    .font(.body.weight(.semibold))
+                                Text("上一级")
+                            }
+                        }
                     }
-                    .disabled(model.selectedFile == nil && model.breadcrumbs.isEmpty)
-                    .accessibilityLabel("返回上一级目录")
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showPairingSheet = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(model.isConnected ? Color.green : (model.hasPairing ? Color.orange : Color.gray))
+                                .frame(width: 8, height: 8)
+                            Text(model.hasPairing ? model.status : "配对 Mac")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(.secondarySystemFill), in: Capsule())
+                    }
                 }
             }
-            .navigationTitle(model.showingLocalVideos ? "本地视频" : model.rootName)
-            .sheet(isPresented: $showPairing) { pairingForm }
-            .fullScreenCover(isPresented: $showFullscreen) {
-                if let playback = model.vlcPlayback {
-                    VLCFullscreenPlayback(playback: playback) { showFullscreen = false }
-                }
-            }
         }
-        .tint(Color(red: 0.23, green: 0.40, blue: 0.32))
-        .task { model.restore(); showPairing = !model.hasPairing }
-        .onChange(of: model.hasPairing) { _, paired in if !paired { showPairing = true } }
-        .onChange(of: model.selectedFile) { _, file in if file == nil { showFullscreen = false } }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background { model.stopPlaybackForBackground() }
-        }
-    }
-    private var fullscreenCloseButton: some View {
-        Button { showFullscreen = false } label: {
-            Image(systemName: "xmark").font(.headline)
-                .foregroundStyle(.white).padding(12)
-                .background(.black.opacity(0.65), in: Circle())
-        }
-        .padding(20)
-        .accessibilityLabel("退出全屏")
     }
 
-    private var pairingForm: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Button("扫描 Mac 上的二维码", systemImage: "qrcode.viewfinder") {
-                        scannerError = nil
-                        showScanner = true
+    private var breadcrumbBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button {
+                    model.navigateToBreadcrumb(depth: 0)
+                } label: {
+                    Label(model.rootName, systemImage: "externaldrive.connected.to.line.below")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(.tertiarySystemFill), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                ForEach(Array(model.breadcrumbs.enumerated()), id: \.offset) { index, crumb in
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    Button {
+                        model.navigateToBreadcrumb(depth: index + 1)
+                    } label: {
+                        Text(crumb)
+                            .font(.caption.weight(index == model.breadcrumbs.count - 1 ? .semibold : .regular))
+                            .foregroundStyle(index == model.breadcrumbs.count - 1 ? .primary : .secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                index == model.breadcrumbs.count - 1
+                                    ? Color.accentColor.opacity(0.14)
+                                    : Color(.tertiarySystemFill),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .background(Color(.systemBackground))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    @ViewBuilder
+    private var contentBody: some View {
+        if !model.hasPairing {
+            ContentUnavailableView {
+                Label("尚未绑定 Mac", systemImage: "laptopcomputer.and.iphone")
+            } description: {
+                Text("将 Mac 与 iPhone 连接到同一 Wi-Fi，在 Mac 打开“近映”并扫描二维码即可直接播放原画视频。")
+            } actions: {
+                Button("扫码连接 Mac") {
+                    showPairingSheet = true
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else if model.isLoadingDirectory && model.entries.isEmpty {
+            VStack(spacing: 12) {
+                Spacer()
+                ProgressView()
+                Text("正在读取视频目录…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
+        } else if model.filteredSharedEntries.isEmpty {
+            ContentUnavailableView(
+                model.sharedSearchText.isEmpty ? "此目录暂无视频" : "未找到匹配条目",
+                systemImage: model.sharedSearchText.isEmpty ? "film.stack" : "magnifyingglass",
+                description: Text(model.sharedSearchText.isEmpty ? "可下拉刷新，或在 Mac 端添加视频文件。" : "请尝试其他搜索关键词。")
+            )
+        } else {
+            List {
+                ForEach(model.filteredSharedEntries) { entry in
+                    SharedEntryRow(
+                        entry: entry,
+                        isDownloaded: !entry.isDirectory && model.localDownloadedNames.contains(entry.name),
+                        downloadTask: entry.isDirectory ? nil : model.downloadTask(forPath: model.breadcrumbs + [entry.name]),
+                        onOpen: { model.openSharedEntry(entry) },
+                        onDownload: {
+                            model.enqueueDownload(
+                                name: entry.name,
+                                pathComponents: model.breadcrumbs + [entry.name],
+                                knownSize: entry.size
+                            )
+                        },
+                        onPauseDownload: { id in model.pauseDownload(id: id) },
+                        onResumeDownload: { id in model.resumeDownload(id: id) },
+                        onCancelDownload: { id in model.cancelDownload(id: id) }
+                    )
+                }
+            }
+            .listStyle(.plain)
+            .refreshable {
+                await model.refreshCurrentDirectory()
+            }
+        }
+    }
+}
+
+private struct SharedEntryRow: View {
+    let entry: DirectoryEntry
+    let isDownloaded: Bool
+    let downloadTask: DownloadTaskRecord?
+    let onOpen: () -> Void
+    let onDownload: () -> Void
+    let onPauseDownload: (UUID) -> Void
+    let onResumeDownload: (UUID) -> Void
+    let onCancelDownload: (UUID) -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: onOpen) {
+                HStack(spacing: 12) {
+                    iconBadge
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.name)
+                            .font(.body.weight(entry.isDirectory ? .medium : .regular))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        if !entry.isDirectory {
+                            HStack(spacing: 6) {
+                                Text(VideoCatalog.formatBadge(for: entry.name))
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 4))
+
+                                if let size = entry.size {
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                if let task = downloadTask {
+                                    Text(statusLabel(for: task))
+                                        .font(.caption)
+                                        .foregroundStyle(Color.accentColor)
+                                } else if isDownloaded {
+                                    Text("已离线保存")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if entry.isDirectory {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            } else {
+                trailingVideoAction
+            }
+        }
+        .padding(.vertical, 4)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if !entry.isDirectory && !isDownloaded && downloadTask == nil {
+                Button {
+                    onDownload()
+                } label: {
+                    Label("缓存到本地", systemImage: "arrow.down.to.line")
+                }
+                .tint(.accentColor)
+            }
+        }
+        .contextMenu {
+            Button {
+                onOpen()
+            } label: {
+                Label(entry.isDirectory ? "打开文件夹" : "立即播放", systemImage: entry.isDirectory ? "folder" : "play.fill")
+            }
+            if !entry.isDirectory && !isDownloaded && downloadTask == nil {
+                Button {
+                    onDownload()
+                } label: {
+                    Label("缓存到本地", systemImage: "arrow.down.circle")
+                }
+            }
+        }
+    }
+
+    private var iconBadge: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(entry.isDirectory ? Color.accentColor.opacity(0.14) : Color(.secondarySystemFill))
+                .frame(width: 42, height: 42)
+            Image(systemName: entry.isDirectory ? "folder.fill" : "play.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(entry.isDirectory ? Color.accentColor : .primary)
+        }
+    }
+
+    @ViewBuilder
+    private var trailingVideoAction: some View {
+        if let task = downloadTask {
+            Menu {
+                if task.state == .downloading || task.state == .queued {
+                    Button {
+                        onPauseDownload(task.id)
+                    } label: {
+                        Label("暂停下载", systemImage: "pause.circle")
+                    }
+                } else {
+                    Button {
+                        onResumeDownload(task.id)
+                    } label: {
+                        Label("继续下载", systemImage: "play.circle")
                     }
                 }
-                Section("或粘贴配对信息") {
-                    TextEditor(text: $model.payloadText)
-                        .frame(minHeight: 130)
+                Button(role: .destructive) {
+                    onCancelDownload(task.id)
+                } label: {
+                    Label("取消下载", systemImage: "trash")
+                }
+            } label: {
+                ZStack {
+                    Circle()
+                        .stroke(Color(.tertiarySystemFill), lineWidth: 2.5)
+                        .frame(width: 28, height: 28)
+                    Circle()
+                        .trim(from: 0, to: max(0.06, task.fraction))
+                        .stroke(task.state == .failed ? Color.orange : Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: task.state == .paused ? "pause.fill" : (task.state == .failed ? "exclamationmark" : "arrow.down"))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(task.state == .failed ? .orange : Color.accentColor)
+                }
+            }
+        } else if isDownloaded {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.green)
+                .accessibilityLabel("已下载到本地")
+        } else {
+            Button(action: onDownload) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.title3)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 32, height: 32)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("下载到本地")
+        }
+    }
+
+    private func statusLabel(for task: DownloadTaskRecord) -> String {
+        let pct = Int((task.fraction * 100).rounded())
+        return switch task.state {
+        case .queued: "排队中"
+        case .downloading: "下载中 \(pct)%"
+        case .paused: "已暂停 \(pct)%"
+        case .failed: "可续传 \(pct)%"
+        }
+    }
+}
+
+// MARK: - Tab 2: 本地视频与下载队列页
+
+private struct LocalLibraryTabView: View {
+    @ObservedObject var model: BrowserModel
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if model.downloadTasks.isEmpty && model.localVideos.isEmpty {
+                    ContentUnavailableView(
+                        "暂无离线视频",
+                        systemImage: "arrow.down.doc",
+                        description: Text("在“共享媒体”中点视频右侧的下载按钮，即可将原视频保存到手机离线观看。")
+                    )
+                } else {
+                    List {
+                        if !model.downloadTasks.isEmpty {
+                            Section("下载队列（支持断点续传）") {
+                                ForEach(model.downloadTasks) { task in
+                                    DownloadTaskRow(
+                                        task: task,
+                                        onPause: { model.pauseDownload(id: task.id) },
+                                        onResume: { model.resumeDownload(id: task.id) },
+                                        onCancel: { model.cancelDownload(id: task.id) }
+                                    )
+                                }
+                            }
+                        }
+
+                        Section {
+                            if model.filteredLocalVideos.isEmpty {
+                                Text(model.localSearchText.isEmpty ? "暂无已完成的本地视频" : "没有匹配的本地视频")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 8)
+                            } else {
+                                ForEach(model.filteredLocalVideos) { item in
+                                    LocalVideoRow(
+                                        item: item,
+                                        onPlay: { model.openLocalVideo(item) },
+                                        onDelete: { model.deleteLocalVideo(item) }
+                                    )
+                                }
+                            }
+                        } header: {
+                            Text("已保存视频（\(model.localVideos.count)）")
+                        } footer: {
+                            storageFooter
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .refreshable {
+                        model.reloadLocalVideos()
+                    }
+                }
+            }
+            .navigationTitle("本地视频")
+            .searchable(
+                text: $model.localSearchText,
+                placement: .navigationBarDrawer(displayMode: .automatic),
+                prompt: "搜索已下载的本地视频"
+            )
+        }
+    }
+
+    private var storageFooter: some View {
+        let used = ByteCountFormatter.string(fromByteCount: model.totalLocalBytes, countStyle: .file)
+        if let avail = model.availableDiskBytes {
+            let free = ByteCountFormatter.string(fromByteCount: avail, countStyle: .file)
+            return Text("已占用 \(used) · 手机剩余可用空间 \(free)。文件同时可在系统“文件”App 的“近映 iOS”目录中查看。")
+        }
+        return Text("已占用 \(used)。")
+    }
+}
+
+private struct DownloadTaskRow: View {
+    let task: DownloadTaskRecord
+    let onPause: () -> Void
+    let onResume: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                Text(task.name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+                Spacer(minLength: 8)
+                HStack(spacing: 12) {
+                    if task.state == .downloading || task.state == .queued {
+                        Button(action: onPause) {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button(action: onResume) {
+                            Image(systemName: "arrow.clockwise.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button(role: .destructive, action: onCancel) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.red.opacity(0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            ProgressView(value: task.fraction)
+                .tint(task.state == .failed ? .orange : .accentColor)
+
+            HStack {
+                Text(progressSizeText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(stateStatusText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(task.state == .failed ? .orange : .secondary)
+            }
+
+            if let err = task.errorDescription, task.state == .failed {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var progressSizeText: String {
+        let written = ByteCountFormatter.string(fromByteCount: task.bytesWritten, countStyle: .file)
+        if let total = task.expectedBytes, total > 0 {
+            let all = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            return "\(written) / \(all)"
+        }
+        return written
+    }
+
+    private var stateStatusText: String {
+        let pct = Int((task.fraction * 100).rounded())
+        switch task.state {
+        case .queued:
+            return "等待下载"
+        case .downloading:
+            let speed = ByteCountFormatter.string(fromByteCount: Int64(max(0, task.bytesPerSecond)), countStyle: .file)
+            return "\(speed)/s · \(pct)%"
+        case .paused:
+            return "已暂停 · \(pct)%"
+        case .failed:
+            return "网络中断，点右侧按钮续传"
+        }
+    }
+}
+
+private struct LocalVideoRow: View {
+    let item: LocalVideoItem
+    let onPlay: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: onPlay) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.accentColor.opacity(0.14))
+                            .frame(width: 42, height: 42)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.name)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        HStack(spacing: 6) {
+                            Text(VideoCatalog.formatBadge(for: item.name))
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 4))
+
+                            Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            Text("·")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+
+                            Text(item.modifiedAt.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            ShareLink(item: item.url) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 3)
+        .swipeActions(edge: .trailing) {
+            Button("删除", systemImage: "trash", role: .destructive, action: onDelete)
+        }
+        .contextMenu {
+            Button(action: onPlay) {
+                Label("离线播放", systemImage: "play.fill")
+            }
+            ShareLink(item: item.url) {
+                Label("导出或分享", systemImage: "square.and.arrow.up")
+            }
+            Divider()
+            Button(role: .destructive, action: onDelete) {
+                Label("删除本地文件", systemImage: "trash")
+            }
+        }
+    }
+}
+
+// MARK: - 配对与连接管理弹窗
+
+private struct PairingSheetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var model: BrowserModel
+    @State private var showScanner = false
+    @State private var scannerError: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if model.hasPairing {
+                    Section("当前绑定状态") {
+                        HStack {
+                            Label(model.rootName, systemImage: "desktopcomputer")
+                            Spacer()
+                            Text(model.isConnected ? "在线" : model.status)
+                                .font(.subheadline)
+                                .foregroundStyle(model.isConnected ? .green : .orange)
+                        }
+                        Button("立即刷新连接") {
+                            Task {
+                                await model.refreshCurrentDirectory()
+                                if model.isConnected { dismiss() }
+                            }
+                        }
+                        Button("解除当前 Mac 绑定", role: .destructive) {
+                            model.unpairCurrentMac()
+                        }
+                    }
+                }
+
+                Section(model.hasPairing ? "更换或重新配对" : "扫码配对（推荐）") {
+                    Button {
+                        scannerError = nil
+                        showScanner = true
+                    } label: {
+                        Label("扫描 Mac 上的二维码", systemImage: "qrcode.viewfinder")
+                            .font(.body.weight(.medium))
+                    }
+                }
+
+                Section("手动粘贴配对码") {
+                    TextField("粘贴 NV2:... 配对码", text: $model.payloadText, axis: .vertical)
+                        .lineLimit(3...6)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .accessibilityLabel("配对信息")
-                    Button("连接") { Task { if await model.connect() { showPairing = false } } }
-                        .disabled(model.isConnecting)
-                    if model.isConnecting { ProgressView("正在配对…") }
-                    if let error = model.errorMessage { Text(error).font(.footnote).foregroundStyle(.red) }
+                        .font(.system(.footnote, design: .monospaced))
+
+                    Button {
+                        Task {
+                            if await model.connect() {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        if model.isConnecting {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("正在建立加密连接…")
+                            }
+                        } else {
+                            Text("连接并绑定")
+                        }
+                    }
+                    .disabled(model.isConnecting || model.payloadText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let error = model.pairingErrorMessage {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
                 }
+
                 Section {
-                    Text("Mac 与 iPhone 需在同一局域网。配对会安全保存在本机，下次自动连接。新手机需使用 Mac 生成的新配对码。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    Text("请确保 Mac 与 iPhone 连接同一个路由器的 Wi-Fi。一对一绑定完成后，密钥安全保存在手机钥匙串中，后续打开应用将自动重连。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("连接 Mac")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
             .navigationDestination(isPresented: $showScanner) {
                 ZStack(alignment: .bottom) {
-                    VStack(spacing: 0) {
-                        PairingScannerView { result in
-                            switch result {
-                            case .success(let value):
-                                model.payloadText = value
-                                showScanner = false
-                                Task { if await model.connect() { showPairing = false } }
-                            case .failure(let error):
-                                scannerError = error.localizedDescription
+                    PairingScannerView { result in
+                        switch result {
+                        case .success(let code):
+                            model.payloadText = code
+                            showScanner = false
+                            Task {
+                                if await model.connect(with: code) {
+                                    dismiss()
+                                }
                             }
+                        case .failure(let error):
+                            scannerError = error.localizedDescription
                         }
-                        VStack(spacing: 4) {
-                            Text("请让完整二维码和白边进入画面，调亮 Mac 屏幕并调整距离至清晰对焦。")
-                            Text("扫码成功后取景页会关闭；若随后出现连接错误，表示扫码已成功，请按提示检查配对或网络。")
+                    }
+                    .ignoresSafeArea()
+
+                    VStack(spacing: 8) {
+                        if let scannerError {
+                            Text(scannerError)
+                                .font(.footnote)
+                                .foregroundStyle(.white)
+                                .padding(12)
+                                .frame(maxWidth: .infinity)
+                                .background(.red.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))
                         }
-                        .font(.footnote)
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(12)
-                        .frame(maxWidth: .infinity)
-                        .background(.black.opacity(0.78))
+                        Text("将 Mac 窗口中的完整二维码放入取景框内即可自动识别")
+                            .font(.footnote)
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                            .environment(\.colorScheme, .dark)
                     }
-                    if let scannerError {
-                        Text(scannerError).font(.footnote).foregroundStyle(.white)
-                            .padding().frame(maxWidth: .infinity).background(.red.opacity(0.85))
-                    }
+                    .padding(16)
                 }
                 .navigationTitle("扫描二维码")
                 .navigationBarTitleDisplayMode(.inline)

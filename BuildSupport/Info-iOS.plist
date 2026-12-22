@@ -12,6 +12,10 @@
     <string>APPL</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
     <key>NSCameraUsageDescription</key>
     <string>扫描 Mac 上显示的近映配对二维码以建立本地安全连接。</string>
     <key>NSLocalNetworkUsageDescription</key>

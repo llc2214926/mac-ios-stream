@@ -1,46 +1,70 @@
 import CoreServices
-import CryptoKit
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
+struct OpenedVideoFile: Sendable {
+    let descriptor: Int32
+    let size: Int64
+    let etag: String
+    let contentType: String
+}
+
+enum VideoFileAccessError: Error {
+    case notFound
+    case forbidden
+}
+
+/// 纯内存实时视频目录索引 + 安全 openat 文件访问器：
+/// - 免除磁盘临时 .bin 文件与重复 AES 加解密开销，毫秒级响应目录查询；
+/// - 过滤隐藏目录与 macOS `._` 资源分叉伪视频文件，杜绝误点损坏条目；
+/// - 基于目录文件描述符与 `O_NOFOLLOW` 安全打开视频文件，彻底替代外部 dufs 进程。
 final class VideoIndex: @unchecked Sendable {
-    private struct Identity: Equatable {
+    fileprivate struct Identity: Equatable {
         let device: Int32
         let inode: UInt64
         init(_ info: stat) { device = info.st_dev; inode = info.st_ino }
     }
-    private struct Node {
+
+    fileprivate struct Node {
         let identity: Identity
         var children: Set<String> = []
         var videos: [VideoCatalog.Entry] = []
         var positiveChildren = 0
         var hasVideo: Bool { !videos.isEmpty || positiveChildren > 0 }
     }
-    private struct Scan {
+
+    fileprivate struct Scan {
         let identity: Identity
         let children: [String: Identity]
         let videos: [VideoCatalog.Entry]
     }
-    private struct Frame {
+
+    fileprivate struct Frame {
         let path: String
         var descriptor: Int32
         var children: [String]
     }
 
+    struct PublishedDirectory: Sendable {
+        let pages: [Int: Data]
+        let hasMultiplePages: Bool
+    }
+
     private var root: URL
     private let securityRoot: URL
-    private let excludedDirectory: String
-    private let output: URL
-    private let key: SymmetricKey
     private let queue = DispatchQueue(label: "nearview.video-index", qos: .utility)
-    private let stopLock = NSLock()
+    private let stateLock = NSLock()
     private var stopped = false
-    private var nodes: [String: Node] = [:]
-    private var catalogPageCounts: [String: Int] = [:]
-    private var stream: FSEventStreamRef?
-    private var streamContext: Unmanaged<VideoIndex>?
     private var rootDescriptor: Int32 = -1
     private var hasSecurityScope = false
+
+    private var nodes: [String: Node] = [:]
+    private var published: [String: PublishedDirectory] = [:]
+    private var currentRevision: UInt64 = 1
+
+    private var stream: FSEventStreamRef?
+    private var streamContext: Unmanaged<VideoIndex>?
     private var debounce: DispatchWorkItem?
     private var dirty: Set<String> = []
     private var changedVideos: [String: Set<String>] = [:]
@@ -49,13 +73,90 @@ final class VideoIndex: @unchecked Sendable {
     private var needsRebuild = false
     private let onFailure: @Sendable (String) -> Void
 
-    init(root: URL, assets: URL, payload: PairingPayload, onFailure: @escaping @Sendable (String) -> Void) {
-        securityRoot = root
+    init(root: URL, onFailure: @escaping @Sendable (String) -> Void) {
+        self.securityRoot = root
         self.root = root.resolvingSymlinksInPath().standardizedFileURL
-        excludedDirectory = assets.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
-        output = assets.appendingPathComponent(VideoCatalog.assetsPath.last!, isDirectory: true)
-        key = VideoCatalog.key(for: payload)
         self.onFailure = onFailure
+    }
+
+    var revision: UInt64 {
+        stateLock.withLock { currentRevision }
+    }
+
+    func catalogPage(path: String, offset: Int, offsetProvided: Bool) -> (data: Data, requiresPaginationUpgrade: Bool)? {
+        stateLock.withLock {
+            guard !stopped, let directory = published[path], let page = directory.pages[offset] else {
+                return nil
+            }
+            if !offsetProvided && directory.hasMultiplePages {
+                return (page, true)
+            }
+            return (page, false)
+        }
+    }
+
+    /// 通过受控 rootDescriptor 逐级 `openat(..., O_NOFOLLOW)` 只读打开视频原文件，免疫符号链接越权与路径穿越。
+    func openVideoFile(relativeComponents: [String]) throws -> OpenedVideoFile {
+        guard !relativeComponents.isEmpty,
+              let fileName = relativeComponents.last,
+              VideoCatalog.isVideo(fileName),
+              relativeComponents.allSatisfy(VideoCatalog.validName) else {
+            throw VideoFileAccessError.notFound
+        }
+
+        let baseFD = stateLock.withLock { () -> Int32 in
+            guard !stopped, rootDescriptor >= 0 else { return -1 }
+            return dup(rootDescriptor)
+        }
+        guard baseFD >= 0 else { throw VideoFileAccessError.notFound }
+
+        var dirFD = baseFD
+        for folder in relativeComponents.dropLast() {
+            let next = openat(dirFD, folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            close(dirFD)
+            guard next >= 0 else { throw VideoFileAccessError.notFound }
+            dirFD = next
+        }
+
+        let fileFD = openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        close(dirFD)
+        guard fileFD >= 0 else { throw VideoFileAccessError.notFound }
+
+        var info = stat()
+        guard fstat(fileFD, &info) == 0,
+              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              info.st_size > 0 else {
+            close(fileFD)
+            throw VideoFileAccessError.notFound
+        }
+
+        // 开启内核顺序预读，提升大码率 4K 视频与整片下载吞吐
+        _ = fcntl(fileFD, F_RDAHEAD, 1)
+
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        let contentType = Self.mimeType(forExtension: ext)
+        return OpenedVideoFile(
+            descriptor: fileFD,
+            size: Int64(info.st_size),
+            etag: NearviewSourceVersion.fromStat(info),
+            contentType: contentType
+        )
+    }
+
+    private static func mimeType(forExtension ext: String) -> String {
+        if let utType = UTType(filenameExtension: ext), let preferred = utType.preferredMIMEType {
+            return preferred
+        }
+        switch ext {
+        case "mkv": return "video/x-matroska"
+        case "rmvb", "rm": return "application/vnd.rn-realmedia-vbr"
+        case "flv", "f4v": return "video/x-flv"
+        case "ts", "mts", "m2ts", "m2t": return "video/mp2t"
+        case "webm": return "video/webm"
+        case "avi", "divx": return "video/x-msvideo"
+        case "wmv", "asf": return "video/x-ms-wmv"
+        default: return "application/octet-stream"
+        }
     }
 
     func start() async throws {
@@ -65,15 +166,20 @@ final class VideoIndex: @unchecked Sendable {
                     do {
                         try self.checkRunning()
                         self.hasSecurityScope = self.securityRoot.startAccessingSecurityScopedResource()
-                        self.rootDescriptor = open(self.root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                        guard self.rootDescriptor >= 0 else { throw self.posixError() }
+                        let openedFD = open(self.root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        guard openedFD >= 0 else { throw self.posixError() }
+                        self.stateLock.withLock { self.rootDescriptor = openedFD }
+
                         var canonicalPath = [CChar](repeating: 0, count: Int(MAXPATHLEN))
                         let pathResult = canonicalPath.withUnsafeMutableBufferPointer {
-                            fcntl(self.rootDescriptor, F_GETPATH, $0.baseAddress!)
+                            fcntl(openedFD, F_GETPATH, $0.baseAddress!)
                         }
                         guard pathResult == 0 else { throw self.posixError() }
                         let pathLength = canonicalPath.firstIndex(of: 0) ?? canonicalPath.endIndex
-                        let canonical = String(decoding: canonicalPath[..<pathLength].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                        let canonical = String(
+                            decoding: canonicalPath[..<pathLength].map { UInt8(bitPattern: $0) },
+                            as: UTF8.self
+                        )
                         self.root = URL(fileURLWithPath: canonical).standardizedFileURL
                         try self.observeChanges()
                         try self.rebuild()
@@ -87,9 +193,8 @@ final class VideoIndex: @unchecked Sendable {
         } onCancel: { self.stop() }
     }
 
-    // 独立持有目录授权，直到后台读取退出后再清理会话文件。
     func stop(cleanup: @escaping @Sendable () -> Void = {}) {
-        stopLock.withLock { stopped = true }
+        stateLock.withLock { stopped = true }
         queue.async {
             self.debounce?.cancel()
             self.debounce = nil
@@ -99,10 +204,12 @@ final class VideoIndex: @unchecked Sendable {
     }
 
     private func checkRunning() throws {
-        if stopLock.withLock({ stopped }) { throw CancellationError() }
+        if stateLock.withLock({ stopped }) { throw CancellationError() }
     }
 
-    private func posixError() -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    private func posixError() -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
 
     private func closeResources() {
         if let stream {
@@ -113,14 +220,31 @@ final class VideoIndex: @unchecked Sendable {
         }
         streamContext?.release()
         streamContext = nil
-        if rootDescriptor >= 0 { close(rootDescriptor); rootDescriptor = -1 }
-        if hasSecurityScope { securityRoot.stopAccessingSecurityScopedResource(); hasSecurityScope = false }
+        let fdToClose = stateLock.withLock { () -> Int32 in
+            let current = rootDescriptor
+            rootDescriptor = -1
+            published.removeAll()
+            return current
+        }
+        if fdToClose >= 0 {
+            close(fdToClose)
+        }
+        nodes.removeAll()
+        if hasSecurityScope {
+            securityRoot.stopAccessingSecurityScopedResource()
+            hasSecurityScope = false
+        }
     }
 
     private func observeChanges() throws {
         let contextOwner = Unmanaged.passRetained(self)
-        var context = FSEventStreamContext(version: 0, info: contextOwner.toOpaque(),
-                                          retain: nil, release: nil, copyDescription: nil)
+        var context = FSEventStreamContext(
+            version: 0,
+            info: contextOwner.toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
         let callback: FSEventStreamCallback = { _, info, count, rawPaths, flags, _ in
             guard let info else { return }
             let pointers = rawPaths.assumingMemoryBound(to: UnsafePointer<CChar>.self)
@@ -128,10 +252,18 @@ final class VideoIndex: @unchecked Sendable {
             let eventFlags = Array(UnsafeBufferPointer(start: flags, count: count))
             Unmanaged<VideoIndex>.fromOpaque(info).takeUnretainedValue().changed(paths: paths, flags: eventFlags)
         }
-        let options = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents |
-                                              kFSEventStreamCreateFlagWatchRoot)
-        guard let stream = FSEventStreamCreate(nil, callback, &context, [root.path] as CFArray,
-                                              FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.3, options) else {
+        let options = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot
+        )
+        guard let stream = FSEventStreamCreate(
+            nil,
+            callback,
+            &context,
+            [root.path] as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            0.3,
+            options
+        ) else {
             contextOwner.release()
             throw CocoaError(.fileReadUnknown)
         }
@@ -143,15 +275,16 @@ final class VideoIndex: @unchecked Sendable {
 }
 
 private extension VideoIndex {
-    private func parent(of path: String) -> String {
+    func parent(of path: String) -> String {
         guard let separator = path.lastIndex(of: "/") else { return "" }
         return String(path[..<separator])
     }
 
-    private func openDirectory(_ path: String) throws -> Int32 {
+    func openDirectory(_ path: String) throws -> Int32 {
         try checkRunning()
-        var descriptor = dup(rootDescriptor)
-        guard descriptor >= 0 else { throw posixError() }
+        let baseFD = stateLock.withLock { rootDescriptor >= 0 ? dup(rootDescriptor) : -1 }
+        guard baseFD >= 0 else { throw posixError() }
+        var descriptor = baseFD
         for component in path.split(separator: "/") {
             let next = openat(descriptor, String(component), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             close(descriptor)
@@ -161,7 +294,7 @@ private extension VideoIndex {
         return descriptor
     }
 
-    private func scan(_ descriptor: Int32, path: String) throws -> Scan {
+    func scan(_ descriptor: Int32, path: String) throws -> Scan {
         try checkRunning()
         var info = stat()
         guard fstat(descriptor, &info) == 0 else { throw posixError() }
@@ -172,6 +305,7 @@ private extension VideoIndex {
         rewinddir(directory)
         var children: [String: Identity] = [:]
         var videos: [VideoCatalog.Entry] = []
+
         while true {
             try checkRunning()
             errno = 0
@@ -181,51 +315,64 @@ private extension VideoIndex {
             }
             var entry = item.pointee
             let name = withUnsafePointer(to: &entry.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.d_namlen) + 1) { String(validatingCString: $0) }
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.d_namlen) + 1) {
+                    String(validatingCString: $0)
+                }
             }
+            // 排除所有 `.` 开头的隐藏文件/目录（如 .DS_Store、.Trash、._AppleDouble 资源分叉）与符号链接
             guard let name, VideoCatalog.validName(name), entry.d_type != UInt8(DT_LNK) else { continue }
             let video = VideoCatalog.isVideo(name)
             guard entry.d_type == UInt8(DT_DIR) || entry.d_type == UInt8(DT_UNKNOWN) || video else { continue }
-            var metadata = stat()
-            guard fstatat(descriptor, name, &metadata, AT_SYMLINK_NOFOLLOW) == 0 else {
-                if errno == ENOENT { continue }
+
+            var fileStat = stat()
+            guard fstatat(descriptor, name, &fileStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT || errno == EACCES || errno == EPERM { continue }
                 throw posixError()
             }
-            let type = metadata.st_mode & mode_t(S_IFMT)
+            let type = fileStat.st_mode & mode_t(S_IFMT)
             if type == mode_t(S_IFDIR) {
                 let child = path.isEmpty ? name : path + "/" + name
-                guard root.appendingPathComponent(child).path != excludedDirectory else { continue }
-                children[child] = Identity(metadata)
-            } else if type == mode_t(S_IFREG), video {
-                videos.append(VideoCatalog.Entry(name: name, isDirectory: false, size: UInt64(exactly: metadata.st_size)))
+                children[child] = Identity(fileStat)
+            } else if type == mode_t(S_IFREG), video, fileStat.st_size > 0 {
+                videos.append(VideoCatalog.Entry(
+                    name: name,
+                    isDirectory: false,
+                    size: UInt64(exactly: fileStat.st_size),
+                    modifiedAt: Int64(fileStat.st_mtimespec.tv_sec)
+                ))
             }
         }
         return Scan(identity: Identity(info), children: children, videos: videos)
     }
 
-    private func rebuild() throws {
+    func rebuild() throws {
         try checkRunning()
-        // 根目录被替换时不沿用旧文件描述符发布另一棵树。
+        let baseFD = stateLock.withLock { rootDescriptor }
         var current = stat(), opened = stat()
-        guard lstat(root.path, &current) == 0, fstat(rootDescriptor, &opened) == 0,
-              Identity(current) == Identity(opened), current.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+        guard baseFD >= 0,
+              lstat(root.path, &current) == 0,
+              fstat(baseFD, &opened) == 0,
+              Identity(current) == Identity(opened),
+              current.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
             throw CocoaError(.fileReadNoSuchFile)
         }
-        if FileManager.default.fileExists(atPath: output.path) { try FileManager.default.removeItem(at: output) }
-        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
         nodes.removeAll(keepingCapacity: true)
-        catalogPageCounts.removeAll(keepingCapacity: true)
-        try buildSubtree("")
+        var staged: [String: PublishedDirectory] = [:]
+        try buildSubtree("", into: &staged)
+        stateLock.withLock {
+            published = staged
+            currentRevision &+= 1
+        }
     }
 
-    private func buildSubtree(_ rootPath: String) throws {
+    func buildSubtree(_ rootPath: String, into staged: inout [String: PublishedDirectory]) throws {
         let descriptor = try openDirectory(rootPath)
         let result: Scan
         do { result = try scan(descriptor, path: rootPath) } catch { close(descriptor); throw error }
         nodes[rootPath] = Node(identity: result.identity, children: Set(result.children.keys), videos: result.videos)
         var stack = [Frame(path: rootPath, descriptor: descriptor, children: Array(result.children.keys))]
         defer { for frame in stack where frame.descriptor >= 0 { close(frame.descriptor) } }
+
         while !stack.isEmpty {
             try checkRunning()
             if let path = stack[stack.count - 1].children.popLast() {
@@ -234,11 +381,17 @@ private extension VideoIndex {
                     stack[stack.count - 1].descriptor = try openDirectory(stack.last!.path)
                 }
                 let child = openat(stack.last!.descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                guard child >= 0 else { throw posixError() }
-                let result: Scan
-                do { result = try scan(child, path: path) } catch { close(child); throw error }
-                nodes[path] = Node(identity: result.identity, children: Set(result.children.keys), videos: result.videos)
-                stack.append(Frame(path: path, descriptor: child, children: Array(result.children.keys)))
+                if child < 0 {
+                    if errno == ENOENT || errno == EACCES || errno == EPERM {
+                        nodes[stack.last!.path]?.children.remove(path)
+                        continue
+                    }
+                    throw posixError()
+                }
+                let childScan: Scan
+                do { childScan = try scan(child, path: path) } catch { close(child); throw error }
+                nodes[path] = Node(identity: childScan.identity, children: Set(childScan.children.keys), videos: childScan.videos)
+                stack.append(Frame(path: path, descriptor: child, children: Array(childScan.children.keys)))
                 if stack.count > 32, stack[stack.count - 33].descriptor >= 0 {
                     close(stack[stack.count - 33].descriptor)
                     stack[stack.count - 33].descriptor = -1
@@ -249,21 +402,25 @@ private extension VideoIndex {
                 guard var node = nodes[frame.path] else { continue }
                 node.positiveChildren = node.children.reduce(0) { $0 + (nodes[$1]?.hasVideo == true ? 1 : 0) }
                 nodes[frame.path] = node
-                try publish(frame.path)
+                if let encoded = try encodeDirectory(frame.path) {
+                    staged[frame.path] = encoded
+                } else {
+                    staged.removeValue(forKey: frame.path)
+                }
             }
         }
     }
 
-    private func prune(_ path: String) {
+    func prune(_ path: String, removed: inout Set<String>) {
         var stack = [path]
-        while let path = stack.popLast() {
-            guard let node = nodes.removeValue(forKey: path) else { continue }
+        while let current = stack.popLast() {
+            guard let node = nodes.removeValue(forKey: current) else { continue }
             stack.append(contentsOf: node.children)
-            removeCatalog(path)
+            removed.insert(current)
         }
     }
 
-    private func refreshVideos(_ names: Set<String>, in path: String, affected: inout Set<String>) throws {
+    func refreshVideos(_ names: Set<String>, in path: String, affected: inout Set<String>) throws {
         guard var node = nodes[path] else { return }
         let descriptor = try openDirectory(path)
         defer { close(descriptor) }
@@ -272,14 +429,22 @@ private extension VideoIndex {
             guard VideoCatalog.validName(name) else { continue }
             var info = stat()
             if fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
-                if info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), VideoCatalog.isVideo(name) {
-                let entry = VideoCatalog.Entry(name: name, isDirectory: false, size: UInt64(exactly: info.st_size))
-                if let index = node.videos.firstIndex(where: { $0.name == name }) { node.videos[index] = entry }
-                else { node.videos.append(entry) }
+                if info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), VideoCatalog.isVideo(name), info.st_size > 0 {
+                    let entry = VideoCatalog.Entry(
+                        name: name,
+                        isDirectory: false,
+                        size: UInt64(exactly: info.st_size),
+                        modifiedAt: Int64(info.st_mtimespec.tv_sec)
+                    )
+                    if let index = node.videos.firstIndex(where: { $0.name == name }) {
+                        node.videos[index] = entry
+                    } else {
+                        node.videos.append(entry)
+                    }
                 } else {
-                node.videos.removeAll { $0.name == name }
+                    node.videos.removeAll { $0.name == name }
                 }
-            } else if errno == ENOENT || errno == ENOTDIR {
+            } else if errno == ENOENT || errno == ENOTDIR || errno == EACCES || errno == EPERM {
                 node.videos.removeAll { $0.name == name }
             } else {
                 throw posixError()
@@ -287,103 +452,92 @@ private extension VideoIndex {
         }
         nodes[path] = node
         affected.insert(path)
-        var childPath = path
-        var childPositive = wasPositive
-        var parentPositive = node.hasVideo
-        while !childPath.isEmpty, childPositive != parentPositive {
-            let parentPath = parent(of: childPath)
-            guard var parent = nodes[parentPath] else { break }
-            let oldPositive = parent.hasVideo
-            parent.positiveChildren += parentPositive ? 1 : -1
-            nodes[parentPath] = parent
-            affected.insert(parentPath)
-            childPath = parentPath
-            childPositive = oldPositive
-            parentPositive = parent.hasVideo
-        }
+        propagatePositivity(from: path, wasPositive: wasPositive, isPositive: node.hasVideo, affected: &affected)
     }
 
-    private func refresh(_ path: String, affected: inout Set<String>) throws {
+    func refresh(_ path: String, affected: inout Set<String>, removed: inout Set<String>, staged: inout [String: PublishedDirectory]) throws {
         guard let previous = nodes[path] else { return }
-        let descriptor = try openDirectory(path)
+        let descriptor: Int32
+        do {
+            descriptor = try openDirectory(path)
+        } catch {
+            if (error as NSError).code == Int(ENOENT) {
+                prune(path, removed: &removed)
+                return
+            }
+            throw error
+        }
         defer { close(descriptor) }
         let result = try scan(descriptor, path: path)
         for child in previous.children {
-            if result.children[child] == nil || nodes[child]?.identity != result.children[child] { prune(child) }
+            if result.children[child] == nil || nodes[child]?.identity != result.children[child] {
+                prune(child, removed: &removed)
+            }
         }
-        for child in result.children.keys where nodes[child] == nil { try buildSubtree(child) }
+        for child in result.children.keys where nodes[child] == nil {
+            try buildSubtree(child, into: &staged)
+        }
         let positive = result.children.keys.reduce(0) { $0 + (nodes[$1]?.hasVideo == true ? 1 : 0) }
         let node = Node(identity: result.identity, children: Set(result.children.keys), videos: result.videos, positiveChildren: positive)
         nodes[path] = node
         affected.insert(path)
-        var childPath = path
-        var wasPositive = previous.hasVideo
-        var isPositive = node.hasVideo
-        while !childPath.isEmpty, wasPositive != isPositive {
+        propagatePositivity(from: path, wasPositive: previous.hasVideo, isPositive: node.hasVideo, affected: &affected)
+    }
+
+    func propagatePositivity(from startPath: String, wasPositive: Bool, isPositive: Bool, affected: inout Set<String>) {
+        var childPath = startPath
+        var oldChildPositive = wasPositive
+        var newChildPositive = isPositive
+        while !childPath.isEmpty, oldChildPositive != newChildPositive {
             let parentPath = parent(of: childPath)
-            guard var parent = nodes[parentPath] else { break }
-            let oldPositive = parent.hasVideo
-            parent.positiveChildren += isPositive ? 1 : -1
-            nodes[parentPath] = parent
+            guard var parentNode = nodes[parentPath] else { break }
+            let oldParentPositive = parentNode.hasVideo
+            parentNode.positiveChildren += newChildPositive ? 1 : -1
+            nodes[parentPath] = parentNode
             affected.insert(parentPath)
             childPath = parentPath
-            wasPositive = oldPositive
-            isPositive = parent.hasVideo
+            oldChildPositive = oldParentPositive
+            newChildPositive = parentNode.hasVideo
         }
     }
 
-    private func removeCatalog(_ path: String) {
-        let pages = catalogPageCounts.removeValue(forKey: path) ?? 1
-        for page in 0..<pages {
-            try? FileManager.default.removeItem(at: output.appendingPathComponent(VideoCatalog.fileName(for: path, offset: page * VideoCatalog.pageSize)))
-        }
-    }
-
-    private func publish(_ path: String) throws {
+    func encodeDirectory(_ path: String) throws -> PublishedDirectory? {
         try checkRunning()
-        guard let node = nodes[path] else { return }
-        guard path.isEmpty || node.hasVideo else {
-            removeCatalog(path)
-            return
-        }
+        guard let node = nodes[path] else { return nil }
+        guard path.isEmpty || node.hasVideo else { return nil }
         let folders = node.children.compactMap { child -> VideoCatalog.Entry? in
             guard nodes[child]?.hasVideo == true else { return nil }
             return VideoCatalog.Entry(name: (child as NSString).lastPathComponent, isDirectory: true, size: nil)
-        }
-        let entries = folders + node.videos
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let sortedVideos = node.videos.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let entries = folders + sortedVideos
+
         let pageCount = max(1, (entries.count + VideoCatalog.pageSize - 1) / VideoCatalog.pageSize)
         let snapshotID = UUID()
-        // 先写后续页，避免首屏先宣告尚不存在的页面。
-        for page in (0..<pageCount).reversed() {
+        var pages: [Int: Data] = [:]
+        for page in 0..<pageCount {
             let offset = page * VideoCatalog.pageSize
             let end = min(offset + VideoCatalog.pageSize, entries.count)
             let nextOffset = end < entries.count ? end : nil
             let catalog = VideoCatalog(entries: Array(entries[offset..<end]), nextOffset: nextOffset, snapshotID: snapshotID)
-            let data = try catalog.encrypted(using: key, path: path, offset: offset)
-            let destination = output.appendingPathComponent(VideoCatalog.fileName(for: path, offset: offset))
-            try stopLock.withLock {
-                if stopped { throw CancellationError() }
-                try data.write(to: destination, options: .atomic)
-            }
+            let data = try JSONEncoder().encode(catalog)
+            guard data.count <= VideoCatalog.maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+            pages[offset] = data
         }
-        let previousPageCount = catalogPageCounts[path] ?? pageCount
-        if pageCount < previousPageCount {
-            for page in pageCount..<previousPageCount {
-                try? FileManager.default.removeItem(at: output.appendingPathComponent(VideoCatalog.fileName(for: path, offset: page * VideoCatalog.pageSize)))
-            }
-        }
-        catalogPageCounts[path] = pageCount
+        return PublishedDirectory(pages: pages, hasMultiplePages: pageCount > 1)
     }
-}
 
-
-private extension VideoIndex {
     func changed(paths: [String], flags: [FSEventStreamEventFlags]) {
-        guard !stopLock.withLock({ stopped }) else { return }
-        let dropped = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs |
-                                             kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped |
-                                             kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMount |
-                                             kFSEventStreamEventFlagUnmount | kFSEventStreamEventFlagEventIdsWrapped)
+        guard !stateLock.withLock({ stopped }) else { return }
+        let dropped = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagMustScanSubDirs |
+            kFSEventStreamEventFlagUserDropped |
+            kFSEventStreamEventFlagKernelDropped |
+            kFSEventStreamEventFlagRootChanged |
+            kFSEventStreamEventFlagMount |
+            kFSEventStreamEventFlagUnmount |
+            kFSEventStreamEventFlagEventIdsWrapped
+        )
         for (path, flag) in zip(paths, flags) {
             let eventPath = URL(fileURLWithPath: path).standardizedFileURL.path
             let normalized: String
@@ -394,13 +548,20 @@ private extension VideoIndex {
             } else {
                 normalized = eventPath
             }
-            guard normalized != excludedDirectory, !normalized.hasPrefix(excludedDirectory + "/") else { continue }
             if flag & dropped != 0 { needsFullScan = true }
-            if needsFullScan || dirty.count >= 2_048 { needsFullScan = true; dirty.removeAll(); continue }
+            if needsFullScan || dirty.count >= 2_048 {
+                needsFullScan = true
+                dirty.removeAll()
+                continue
+            }
             guard normalized == root.path || normalized.hasPrefix(root.path + "/") else { continue }
             let relative = normalized == root.path ? "" : String(normalized.dropFirst(root.path.count + 1))
+            if relative.split(separator: "/").contains(where: { $0.hasPrefix(".") }) { continue }
+
             var knownParent = parent(of: relative)
-            while !knownParent.isEmpty, nodes[knownParent] == nil { knownParent = parent(of: knownParent) }
+            while !knownParent.isEmpty, nodes[knownParent] == nil {
+                knownParent = parent(of: knownParent)
+            }
             let isDirectory = flag & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0
             let renamed = flag & FSEventStreamEventFlags(kFSEventStreamEventFlagItemRenamed) != 0
             if isDirectory || renamed || flag & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile) == 0 {
@@ -416,12 +577,17 @@ private extension VideoIndex {
             var names = changedVideos[knownParent, default: []]
             if names.insert(name).inserted { changedVideoCount += 1 }
             changedVideos[knownParent] = names
-            if changedVideoCount >= 2_048 { needsFullScan = true; dirty.removeAll(); changedVideos.removeAll(); break }
+            if changedVideoCount >= 2_048 {
+                needsFullScan = true
+                dirty.removeAll()
+                changedVideos.removeAll()
+                break
+            }
         }
         guard debounce == nil else { return }
         let work = DispatchWorkItem { [weak self] in self?.applyChanges() }
         debounce = work
-        queue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+        queue.asyncAfter(deadline: .now() + .milliseconds(180), execute: work)
     }
 
     func applyChanges() {
@@ -439,22 +605,34 @@ private extension VideoIndex {
                 try rebuild()
             } else {
                 var affected: Set<String> = []
+                var removed: Set<String> = []
+                var staged: [String: PublishedDirectory] = [:]
                 for path in paths.sorted(by: { $0.count < $1.count }) where nodes[path] != nil {
-                    try refresh(path, affected: &affected)
+                    try refresh(path, affected: &affected, removed: &removed, staged: &staged)
                 }
-                for (parent, names) in videoChanges where !paths.contains(parent) {
-                    try refreshVideos(names, in: parent, affected: &affected)
+                for (parentPath, names) in videoChanges where !paths.contains(parentPath) {
+                    try refreshVideos(names, in: parentPath, affected: &affected)
                 }
-                for path in affected.sorted(by: { $0.count > $1.count }) where nodes[path] != nil { try publish(path) }
+                for path in affected.sorted(by: { $0.count > $1.count }) where nodes[path] != nil {
+                    if let encoded = try encodeDirectory(path) {
+                        staged[path] = encoded
+                    } else {
+                        removed.insert(path)
+                    }
+                }
+                stateLock.withLock {
+                    for dead in removed { published.removeValue(forKey: dead) }
+                    for (k, v) in staged { published[k] = v }
+                    currentRevision &+= 1
+                }
             }
             needsRebuild = false
         } catch is CancellationError {
             return
         } catch {
-            // 读取失败不能当作空目录；撤回旧快照，下一次变动重新协调。
             needsRebuild = true
-            try? FileManager.default.removeItem(at: output)
-            onFailure("视频目录暂时无法更新：" + error.localizedDescription)
+            stateLock.withLock { published.removeAll() }
+            onFailure("视频目录无法继续访问：" + error.localizedDescription)
         }
     }
 }

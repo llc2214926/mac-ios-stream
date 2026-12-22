@@ -4,10 +4,10 @@ import SwiftUI
 
 @MainActor
 private final class NearviewAppDelegate: NSObject, NSApplicationDelegate {
-    let service = DufsService()
+    let service = SharingService()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        DufsService.logInfo("Application started", category: "app")
+        SharingService.logInfo("Application started", category: "app")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -25,9 +25,10 @@ struct NearviewMacApp: App {
     var body: some Scene {
         Window("近映", id: "sharing") {
             ShareWindow(service: appDelegate.service)
-                .frame(minWidth: 600, minHeight: 620)
+                .frame(minWidth: 560, minHeight: 560)
         }
-        .defaultSize(width: 640, height: 820)
+        .defaultSize(width: 600, height: 700)
+
         MenuBarExtra("近映", systemImage: "play.rectangle.on.rectangle.fill") {
             MenuBarView(service: appDelegate.service)
         }
@@ -38,111 +39,113 @@ struct NearviewMacApp: App {
 @MainActor
 private struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
-    @ObservedObject var service: DufsService
+    @ObservedObject var service: SharingService
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(service.status).font(.headline).lineLimit(2)
-            Button("打开近映") {
-                DufsService.logInfo("Open sharing window requested", category: "ui")
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(service.isRunning ? Color.green : Color.gray.opacity(0.5))
+                    .frame(width: 8, height: 8)
+                Text(service.status)
+                    .font(.headline)
+                    .lineLimit(2)
+            }
+            if let device = service.pairedDevice {
+                Text("已绑定：\(device.name)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Button("打开主窗口") {
                 openWindow(id: "sharing")
                 DispatchQueue.main.async {
                     NSApp.activate(ignoringOtherApps: true)
-                    let windows = NSApp.windows.filter { $0.title == "近映" }
-                    if let window = windows.first {
-                        window.makeKeyAndOrderFront(nil)
-                        DufsService.logInfo("Open sharing window completed found=true visible=\(window.isVisible) key=\(window.isKeyWindow) count=\(windows.count)", category: "ui")
-                    } else {
-                        let titles = NSApp.windows.map(\.title).filter { !$0.isEmpty }.joined(separator: "|")
-                        DufsService.logError("Open sharing window completed found=false windowTitles=\(titles)", category: "ui")
-                    }
+                    NSApp.windows.first { $0.title == "近映" }?.makeKeyAndOrderFront(nil)
                 }
             }
-            if service.pairingPayload != nil {
+            if service.isRunning {
                 Button("停止共享", role: .destructive) {
-                    DufsService.logInfo("Stop sharing requested from menu", category: "ui")
                     service.stop()
                 }
             }
             Divider()
-            Button("打开日志文件夹") {
-                let opened = NSWorkspace.shared.open(DufsService.logDirectoryURL)
-                DufsService.logInfo("Open log folder requested result=\(opened)", category: "ui")
+            Button("打开日志目录") {
+                _ = NSWorkspace.shared.open(SharingService.logDirectoryURL)
             }
-            Text(DufsService.currentLogFileURL.path)
-                .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
             Button("退出近映", role: .destructive) {
-                DufsService.logInfo("Application termination requested from menu", category: "ui")
                 NSApp.terminate(nil)
             }
         }
-        .padding()
-        .frame(width: 260)
+        .padding(14)
+        .frame(width: 240)
     }
 }
 
 @MainActor
 private struct ShareWindow: View {
-    @ObservedObject var service: DufsService
+    @ObservedObject var service: SharingService
     @State private var selectedRoot: URL?
     @State private var hasSecurityScope = false
     @State private var errorMessage: String?
+    @State private var copiedToast = false
     @State private var isStarting = false
     @State private var isRecoveringKeychain = false
     @State private var restoredFolder = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 18) {
                 header
                 folderCard
                 statusCard
                 if service.keychainRecoveryNeeded { keychainRecoveryCard }
-                devicesCard
                 if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
                         .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
                 }
-                if service.pairingPayload != nil {
-                    pairingCard
-                }
+                deviceAndPairingCard
                 footer
             }
-            .padding(28)
+            .padding(26)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .task { restoreFolder() }
-        .onDisappear(perform: releaseFolderScope)
+        .onDisappear(perform: releaseFolderScopeIfStopped)
     }
 
     private var header: some View {
-        HStack(alignment: .top, spacing: 14) {
+        HStack(alignment: .center, spacing: 14) {
             Image(systemName: "play.rectangle.on.rectangle.fill")
-                .font(.system(size: 31, weight: .regular))
-                .foregroundStyle(Color(red: 0.34, green: 0.47, blue: 0.36))
-            VStack(alignment: .leading, spacing: 5) {
-                Text("近映").font(.system(size: 28, weight: .semibold, design: .rounded))
-                Text("只读共享一个文件夹，在 iPhone 上播放原文件。")
-                    .font(.callout).foregroundStyle(.secondary)
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundStyle(Color(red: 0.20, green: 0.48, blue: 0.36))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("近映")
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                Text("同网段 Wi-Fi 一对一直连，在 iPhone 上流畅点播与离线缓存原画视频。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
             Spacer()
         }
     }
 
     private var folderCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("共享目录", systemImage: "folder")
+                Label("共享文件夹", systemImage: "folder.fill")
                     .font(.headline)
                 Spacer()
                 Button("选择文件夹…", action: chooseFolder)
                     .disabled(isStarting)
             }
             if let selectedRoot {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(selectedRoot.lastPathComponent).font(.body.weight(.medium))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(selectedRoot.lastPathComponent)
+                        .font(.body.weight(.semibold))
                     Text(selectedRoot.path)
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
@@ -150,18 +153,15 @@ private struct ShareWindow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
-                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
             } else {
-                Text("尚未选择文件夹")
+                Text("尚未选择要共享的视频目录")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack(spacing: 8) {
-                Image(systemName: "lock.fill").foregroundStyle(.secondary)
-                Text("仅可读取所选目录及其子文件夹；不提供上传或删除。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            Label("只读访问所选文件夹，不转码、不改动任何本地原文件。", systemImage: "lock.shield")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .padding(18)
         .background(.background, in: RoundedRectangle(cornerRadius: 14))
@@ -171,16 +171,23 @@ private struct ShareWindow: View {
     private var statusCard: some View {
         HStack(spacing: 12) {
             Circle()
-                .fill(service.pairingPayload == nil ? Color.gray.opacity(0.55) : Color.green)
+                .fill(service.isRunning ? Color.green : Color.gray.opacity(0.45))
                 .frame(width: 10, height: 10)
             VStack(alignment: .leading, spacing: 4) {
-                Text(service.status.isEmpty ? "服务已停止" : service.status)
+                Text(service.status)
                     .font(.body.weight(.medium))
-                Text("Mac 与 iPhone 需在同一局域网。此功能不需要互联网。")
-                    .font(.caption).foregroundStyle(.secondary)
+                if let addr = service.activeAddress {
+                    Text("局域网地址：\(addr)（HTTPS 加密直连）")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("请确保 Mac 与 iPhone 连接同一个路由器的 Wi-Fi。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
-            if service.pairingPayload == nil {
+            if !service.isRunning {
                 Button(isStarting ? "正在启动…" : "开启共享", action: startSharing)
                     .buttonStyle(.borderedProminent)
                     .disabled(selectedRoot == nil || isStarting)
@@ -189,107 +196,150 @@ private struct ShareWindow: View {
                     .buttonStyle(.bordered)
             }
         }
-        .padding(16)
+        .padding(18)
         .background(.background, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary, lineWidth: 1))
     }
 
     private var keychainRecoveryCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("钥匙串访问未获授权", systemImage: "key.horizontal")
+            Label("需要钥匙串访问权限", systemImage: "key.horizontal.fill")
                 .font(.headline)
-            Text("如果刚才点了“拒绝”，可在此重新请求访问。")
-                .font(.caption).foregroundStyle(.secondary)
-            Button(isRecoveringKeychain ? "正在请求权限…" : "重新确认钥匙串权限", action: retryKeychainAccess)
-                .disabled(isRecoveringKeychain)
-            Text("若仍无法授权，请在“钥匙串访问”中搜索 app.nearview.pairing，检查 mac-devices-v1 和 mac-server-key-v1 的“访问控制”，允许近映访问后返回重试。")
-                .font(.caption).foregroundStyle(.secondary)
-            Button("打开钥匙串访问") {
-                if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.keychainaccess") {
-                    NSWorkspace.shared.open(app)
+            Text("用于保存本机固定 TLS 私钥与一对一配对授权信息。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Button(isRecoveringKeychain ? "正在请求…" : "重新授权钥匙串", action: retryKeychainAccess)
+                    .disabled(isRecoveringKeychain)
+                Button("打开钥匙串访问") {
+                    if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.keychainaccess") {
+                        NSWorkspace.shared.open(app)
+                    }
                 }
+                .buttonStyle(.link)
             }
-            .buttonStyle(.link)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(.background, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary, lineWidth: 1))
-    }
-
-    private var pairingCard: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("连接 iPhone").font(.headline)
-                    Text(service.invitationPending ? "供一台 iPhone 配对；请勿公开分享。" : "此配对码已被使用。添加新手机请生成新的配对码。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let image = qrImage {
-                    image
-                        .interpolation(.none)
-                        .padding(24)
-                        .accessibilityLabel("近映配对二维码")
-                        .background(.white, in: RoundedRectangle(cornerRadius: 8))
-                }
-            }
-            DisclosureGroup("手动配对") {
-                Text(pairingText)
-                    .font(.system(.caption2, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 6)
-            }
-            HStack {
-                Button("复制配对信息") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(pairingText, forType: .string)
-                }
-                .disabled(pairingText.isEmpty)
-                Spacer()
-                Button("生成新配对码") {
-                    do { try service.newInvitation() } catch { errorMessage = record(error, operation: "create invitation") }
-                }
-                .help("替换未使用的配对码，已授权的 iPhone 仍可继续连接。")
-            }
-        }
         .padding(18)
         .background(.background, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary, lineWidth: 1))
     }
 
-    private var devicesCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private var deviceAndPairingCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("授权设备", systemImage: "iphone") .font(.headline)
+                Label("一对一绑定 iPhone", systemImage: "iphone.gen3")
+                    .font(.headline)
                 Spacer()
-                Picker("设备上限", selection: Binding(get: { service.maximumDevices }, set: { value in
-                    do { try service.setMaximumDevices(value) } catch { errorMessage = record(error, operation: "set device limit") }
-                })) {
-                    ForEach(1...5, id: \.self) { Text("\($0) 台").tag($0) }
+                if service.pairedDevice != nil {
+                    Text("已绑定")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.12), in: Capsule())
+                } else {
+                    Text("待配对")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.quaternary.opacity(0.5), in: Capsule())
                 }
-                .frame(width: 170)
             }
-            if service.devices.isEmpty { Text("尚未配对设备").foregroundStyle(.secondary) }
-            ForEach(service.devices) { device in
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(device.name).font(.body.weight(.medium))
+
+            if let device = service.pairedDevice {
+                HStack(spacing: 12) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.title2)
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(device.name)
+                            .font(.body.weight(.semibold))
                         if let seen = device.lastSeen {
-                            Text("最近访问：\(seen.formatted(date: .omitted, time: .standard))").font(.caption).foregroundStyle(.secondary)
+                            Text("最近活跃：\(seen.formatted(date: .omitted, time: .standard))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         } else {
-                            Text("已记住此设备").font(.caption).foregroundStyle(.secondary)
+                            Text("已记住配对，开启共享后 iPhone 将自动重连")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
-                    Button("断开并作废", role: .destructive) {
-                        do { try service.revokeDevice(device.id) } catch { errorMessage = record(error, operation: "revoke device") }
+                    if !service.invitationActive {
+                        Button("更换设备") {
+                            do { try service.beginReplacementPairing() }
+                            catch { errorMessage = record(error, operation: "begin replacement pairing") }
+                        }
+                    } else {
+                        Button("取消更换") {
+                            do { try service.cancelReplacementPairing() }
+                            catch { errorMessage = record(error, operation: "cancel replacement pairing") }
+                        }
+                    }
+                    Button("解除配对", role: .destructive) {
+                        do { try service.unpairDevice() }
+                        catch { errorMessage = record(error, operation: "unpair device") }
                     }
                 }
+                .padding(12)
+                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
             }
-            Text("停止共享会保留设备授权。断开设备会立即停止传输，并使旧授权和当前配对码作废；重新连接需生成并扫描新配对码。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
+            if service.invitationActive {
+                if service.isRunning, let qrImage {
+                    Divider()
+                    HStack(alignment: .center, spacing: 20) {
+                        qrImage
+                            .interpolation(.none)
+                            .padding(16)
+                            .background(.white, in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary, lineWidth: 1))
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(service.pairedDevice == nil ? "使用 iPhone 扫描二维码完成绑定" : "扫描新二维码以替换为另一台 iPhone")
+                                .font(.subheadline.weight(.semibold))
+                            Text("在 iPhone 打开“近映”，点击右上角连接按钮扫描此二维码。配对信息将安全存入钥匙串，后续在同一 Wi-Fi 下会自动重连。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            HStack(spacing: 10) {
+                                Button(copiedToast ? "已复制配对码" : "复制配对码") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(pairingText, forType: .string)
+                                    copiedToast = true
+                                    Task {
+                                        try? await Task.sleep(for: .seconds(2))
+                                        copiedToast = false
+                                    }
+                                }
+                                .disabled(pairingText.isEmpty)
+
+                                Button("刷新二维码") {
+                                    do { try service.beginReplacementPairing() }
+                                    catch { errorMessage = record(error, operation: "refresh invitation") }
+                                }
+                            }
+
+                            DisclosureGroup("查看文本配对码") {
+                                Text(pairingText)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .padding(.top, 4)
+                            }
+                            .font(.caption)
+                        }
+                    }
+                } else if !service.isRunning {
+                    Text(service.pairedDevice == nil
+                         ? "先选择共享文件夹并点击“开启共享”，此处将显示配对二维码。"
+                         : "开启共享后，将显示新配对二维码以更换设备。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .padding(18)
         .background(.background, in: RoundedRectangle(cornerRadius: 14))
@@ -306,17 +356,19 @@ private struct ShareWindow: View {
         filter.message = Data(pairingText.utf8)
         filter.correctionLevel = "M"
         guard let output = filter.outputImage else { return nil }
-        let scale = max(1, floor(320 / output.extent.width))
+        let scale = max(1, floor(220 / output.extent.width))
         let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let cgImage = CIContext().createCGImage(scaled, from: scaled.extent) else { return nil }
         return Image(decorative: cgImage, scale: 1)
     }
 
     private var footer: some View {
-        HStack(alignment: .top, spacing: 7) {
-            Image(systemName: "info.circle").foregroundStyle(.secondary)
-            Text("原文件按需读取，Mac 不会转码或压缩视频。性能、实际片源兼容性和 iPhone 播放仍需实机验证。")
-                .font(.caption).foregroundStyle(.secondary)
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "wifi")
+                .foregroundStyle(.secondary)
+            Text("专为同网段 Wi-Fi 一对一场景优化：支持 HTTP Keep-Alive 持久流传输、秒开定位与断点离线缓存。关闭窗口不会停止后台共享，可随时从顶部菜单栏控制。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -335,9 +387,7 @@ private struct ShareWindow: View {
 
     private func record(_ error: Error, operation: String) -> String {
         let value = error as NSError
-        var details = "\(value.domain) \(value.code): \(value.localizedDescription)"
-        if let reason = value.localizedFailureReason, !reason.isEmpty { details += "; reason=\(reason)" }
-        DufsService.logError("\(operation) failed [\(details)]", category: "window")
+        SharingService.logError("\(operation) failed [\(value.domain) \(value.code): \(value.localizedDescription)]", category: "window")
         return error.localizedDescription
     }
 
@@ -350,24 +400,28 @@ private struct ShareWindow: View {
         panel.prompt = "选择共享文件夹"
         guard panel.runModal() == .OK, let selected = panel.url else { return }
         errorMessage = nil
+        let wasRunning = service.isRunning
         service.stop()
         if hasSecurityScope {
             selectedRoot?.stopAccessingSecurityScopedResource()
             hasSecurityScope = false
         }
         selectedRoot = nil
-        let hasAccess = selected.startAccessingSecurityScopedResource()
-        guard hasAccess else {
+        guard selected.startAccessingSecurityScopedResource() else {
             errorMessage = record(CocoaError(.fileReadNoPermission), operation: "access selected folder")
             return
         }
         hasSecurityScope = true
         selectedRoot = selected
-        DufsService.logInfo("Folder selected name=\(selected.lastPathComponent)", category: "window")
         do {
             let bookmark = try selected.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
             UserDefaults.standard.set(bookmark, forKey: "shared-folder-bookmark")
-        } catch { errorMessage = "已选择文件夹，但无法记住位置：" + record(error, operation: "save folder bookmark") }
+        } catch {
+            errorMessage = "已选择文件夹，但无法保存书签：" + record(error, operation: "save folder bookmark")
+        }
+        if wasRunning {
+            startSharing()
+        }
     }
 
     private func restoreFolder() {
@@ -376,14 +430,22 @@ private struct ShareWindow: View {
         guard let data = UserDefaults.standard.data(forKey: "shared-folder-bookmark") else { return }
         do {
             var stale = false
-            let url = try URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale)
+            let url = try URL(
+                resolvingBookmarkData: data,
+                options: [.withSecurityScope, .withoutUI],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            )
             guard url.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
             hasSecurityScope = true
             selectedRoot = url
             if stale {
-                UserDefaults.standard.set(try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil), forKey: "shared-folder-bookmark")
+                let updated = try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+                UserDefaults.standard.set(updated, forKey: "shared-folder-bookmark")
             }
-        } catch { errorMessage = "请重新选择共享文件夹：" + record(error, operation: "restore folder bookmark") }
+        } catch {
+            errorMessage = "请重新选择共享文件夹：" + record(error, operation: "restore folder bookmark")
+        }
     }
 
     private func startSharing() {
@@ -401,14 +463,14 @@ private struct ShareWindow: View {
             defer { isStarting = false }
             do {
                 try await service.start(rootURL: selectedRoot)
-                DufsService.logInfo("Start sharing UI completed", category: "window")
             } catch {
                 errorMessage = record(error, operation: "start sharing")
             }
         }
     }
 
-    private func releaseFolderScope() {
+    private func releaseFolderScopeIfStopped() {
+        guard !service.isRunning else { return }
         if hasSecurityScope {
             selectedRoot?.stopAccessingSecurityScopedResource()
             hasSecurityScope = false
@@ -416,8 +478,10 @@ private struct ShareWindow: View {
     }
 
     private func stopSharing() {
-        DufsService.logInfo("Stop sharing requested from main window", category: "window")
         service.stop()
-        releaseFolderScope()
+        if hasSecurityScope {
+            selectedRoot?.stopAccessingSecurityScopedResource()
+            hasSecurityScope = false
+        }
     }
 }

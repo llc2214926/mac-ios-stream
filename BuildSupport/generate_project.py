@@ -5,7 +5,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "Nearview.xcodeproj"
-PROJECT.mkdir(exist_ok=True)
+if not PROJECT.exists():
+    PROJECT.mkdir(parents=True, exist_ok=True)
 objects = {}
 
 def ident(name):
@@ -63,13 +64,12 @@ for name, path, kind in [
     ("ios-vlc-framework", "Vendor/MobileVLCKit.xcframework", "wrapper.xcframework"),
     ("ios-discovery", "iOSApp/PeerDiscovery.swift", "sourcecode.swift"),
     ("ios-scanner", "iOSApp/Scanner/PairingScanner.swift", "sourcecode.swift"),
-    ("mac-service", "MacApp/DufsService.swift", "sourcecode.swift"),
+    ("mac-service", "MacApp/SharingService.swift", "sourcecode.swift"),
     ("mac-index", "MacApp/VideoIndex.swift", "sourcecode.swift"),
     ("mac-registry", "MacApp/DeviceRegistry.swift", "sourcecode.swift"),
     ("mac-identity", "MacApp/ServerIdentity.swift", "sourcecode.swift"),
     ("mac-gateway", "MacApp/PairingGateway.swift", "sourcecode.swift"),
     ("mac-app", "MacApp/MacApp.swift", "sourcecode.swift"),
-    ("dufs", "Resources/dufs/dufs", "compiled.mach-o.executable"),
     ("third-party", "ThirdParty", "folder"),
     ("ios-assets", "iOSApp/Assets.xcassets", "folder.assetcatalog"),
     ("mac-assets", "MacApp/Assets.xcassets", "folder.assetcatalog"),
@@ -77,11 +77,8 @@ for name, path, kind in [
     ("mac-info", "BuildSupport/Info-Mac.plist", "text.plist.xml"),
     ("ios-entitlements", "BuildSupport/iOS.entitlements", "text.plist.entitlements"),
     ("mac-entitlements", "BuildSupport/Mac.entitlements", "text.plist.entitlements"),
-    ("dufs-entitlements", "BuildSupport/Dufs.entitlements", "text.plist.entitlements"),
 ]:
     file_refs[name] = add(name, "PBXFileReference", lastKnownFileType=kind, path=path, sourceTree="SOURCE_ROOT")
-
-file_refs["dufs-helper"] = add("dufs-helper", "PBXFileReference", lastKnownFileType="compiled.mach-o.executable", path="dufs-helper", sourceTree="BUILT_PRODUCTS_DIR")
 
 products = {}
 for platform, name in [("ios", "Nearview-iOS.app"), ("mac", "Nearview-Mac.app")]:
@@ -107,15 +104,14 @@ for platform in ("ios", "mac"):
     build_files[f"{platform}-assets"] = add(f"build-{platform}-assets", "PBXBuildFile", fileRef=file_refs[f"{platform}-assets"])
 build_files["ios-vlc-link"] = add("build-ios-vlc-link", "PBXBuildFile", fileRef=file_refs["ios-vlc-framework"], settings={"ATTRIBUTES": ["Link"]})
 build_files["ios-vlc-embed"] = add("build-ios-vlc-embed", "PBXBuildFile", fileRef=file_refs["ios-vlc-framework"], settings={"ATTRIBUTES": ["CodeSignOnCopy", "RemoveHeadersOnCopy"]})
-build_files["dufs-copy"] = add("build-dufs-copy", "PBXBuildFile", fileRef=file_refs["dufs-helper"])
 build_files["ios-third-party"] = add("build-ios-third-party", "PBXBuildFile", fileRef=file_refs["third-party"])
 build_files["mac-third-party"] = add("build-mac-third-party", "PBXBuildFile", fileRef=file_refs["third-party"])
 
 product_group = add("group-products", "PBXGroup", children=list(products.values()), name="Products", sourceTree="<group>")
 ios_group = add("group-ios", "PBXGroup", children=[file_refs[x] for x in ("ios-app", "ios-memory-buffer", "ios-diagnostics", "ios-vlc-player", "ios-vlc-ui", "ios-vlc-framework", "ios-scanner", "ios-discovery", "ios-info", "ios-entitlements", "ios-assets")], name="iOS", sourceTree="<group>")
-mac_group = add("group-mac", "PBXGroup", children=[file_refs[x] for x in ("mac-app", "mac-service", "mac-index", "mac-registry", "mac-identity", "mac-gateway", "mac-info", "mac-entitlements", "dufs-entitlements", "mac-assets")], name="Mac", sourceTree="<group>")
+mac_group = add("group-mac", "PBXGroup", children=[file_refs[x] for x in ("mac-app", "mac-service", "mac-index", "mac-registry", "mac-identity", "mac-gateway", "mac-info", "mac-entitlements", "mac-assets")], name="Mac", sourceTree="<group>")
 shared_group = add("group-shared", "PBXGroup", children=[file_refs["shared-model"], file_refs["shared-tls"], file_refs["shared-source-version"], file_refs["shared-video-index"], file_refs["shared-device"]], name="Shared", sourceTree="<group>")
-resource_group = add("group-resources", "PBXGroup", children=[file_refs["dufs"], file_refs["third-party"]], name="Resources", sourceTree="<group>")
+resource_group = add("group-resources", "PBXGroup", children=[file_refs["third-party"]], name="Resources", sourceTree="<group>")
 main_group = add("group-main", "PBXGroup", children=[ios_group, mac_group, shared_group, resource_group, product_group], sourceTree="SOURCE_ROOT")
 
 def phase(key, isa, files, **extra):
@@ -128,16 +124,6 @@ mac_frameworks = phase("phase-mac-frameworks", "PBXFrameworksBuildPhase", [])
 ios_resources = phase("phase-ios-resources", "PBXResourcesBuildPhase", [build_files["ios-assets"], build_files["ios-third-party"]])
 mac_resources = phase("phase-mac-resources", "PBXResourcesBuildPhase", [build_files["mac-assets"], build_files["mac-third-party"]])
 ios_vlc_embed = phase("phase-ios-vlc-embed", "PBXCopyFilesBuildPhase", [build_files["ios-vlc-embed"]], dstPath="", dstSubfolderSpec=10, name="Embed Frameworks")
-dufs_prepare = phase("phase-dufs-prepare", "PBXShellScriptBuildPhase", [],
-                    inputPaths=["$(PROJECT_DIR)/Resources/dufs/dufs", "$(PROJECT_DIR)/BuildSupport/Dufs.entitlements"],
-                    outputPaths=["$(BUILT_PRODUCTS_DIR)/dufs-helper"], name="Prepare sandboxed dufs helper",
-                    shellPath="/bin/sh",
-                    shellScript='''set -eu
-helper="$BUILT_PRODUCTS_DIR/dufs-helper"
-cp "$PROJECT_DIR/Resources/dufs/dufs" "$helper"
-/usr/bin/codesign --force --sign - --identifier app.nearview.mac.dufs --options runtime --entitlements "$PROJECT_DIR/BuildSupport/Dufs.entitlements" "$helper"
-''')
-dufs_copy = phase("phase-dufs-copy", "PBXCopyFilesBuildPhase", [build_files["dufs-copy"]], dstPath="", dstSubfolderSpec=6, name="Copy dufs to MacOS")
 
 def build_config(key, settings, config_name):
     return add(key, "XCBuildConfiguration", buildSettings=settings, name=config_name)
@@ -149,8 +135,8 @@ project_release = build_config("project-release", common, "Release")
 ios_settings = {
     "CODE_SIGN_ENTITLEMENTS": "BuildSupport/iOS.entitlements",
     "CODE_SIGN_STYLE": "Automatic",
-    "CURRENT_PROJECT_VERSION": "5",
-    "MARKETING_VERSION": "0.3.0",
+    "CURRENT_PROJECT_VERSION": "10",
+    "MARKETING_VERSION": "0.4.0",
     "GENERATE_INFOPLIST_FILE": True,
     "FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(PROJECT_DIR)/Vendor/MobileVLCKit.xcframework/ios-arm64",
     "FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(PROJECT_DIR)/Vendor/MobileVLCKit.xcframework/ios-arm64-simulator",
@@ -166,8 +152,8 @@ ios_settings = {
 mac_settings = {
     "CODE_SIGN_ENTITLEMENTS": "BuildSupport/Mac.entitlements",
     "CODE_SIGN_STYLE": "Automatic",
-    "CURRENT_PROJECT_VERSION": "5",
-    "MARKETING_VERSION": "0.3.0",
+    "CURRENT_PROJECT_VERSION": "10",
+    "MARKETING_VERSION": "0.4.0",
     "ENABLE_APP_SANDBOX": True,
     "GENERATE_INFOPLIST_FILE": True,
     "INFOPLIST_FILE": "BuildSupport/Info-Mac.plist",
@@ -188,7 +174,7 @@ platform_lists = {platform: add(f"config-list-{platform}", "XCConfigurationList"
 targets = {}
 for platform, name, phases in [
     ("ios", "Nearview iOS", [ios_sources, ios_frameworks, ios_resources, ios_vlc_embed]),
-    ("mac", "Nearview Mac", [mac_sources, mac_frameworks, mac_resources, dufs_prepare, dufs_copy]),
+    ("mac", "Nearview Mac", [mac_sources, mac_frameworks, mac_resources]),
 ]:
     targets[platform] = add(f"target-{platform}", "PBXNativeTarget", buildConfigurationList=platform_lists[platform], buildPhases=phases, buildRules=[], dependencies=[], name=name, productName="Nearview-iOS" if platform == "ios" else "Nearview-Mac", productReference=products[platform], productType="com.apple.product-type.application")
 

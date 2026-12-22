@@ -9,6 +9,18 @@ struct PairingClaim: Codable, Sendable {
 
 struct SharedServerStatus: Codable, Sendable {
     let rootName: String
+    let catalogRevision: UInt64
+
+    init(rootName: String, catalogRevision: UInt64 = 0) {
+        self.rootName = rootName
+        self.catalogRevision = catalogRevision
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        rootName = try container.decode(String.self, forKey: .rootName)
+        catalogRevision = try container.decodeIfPresent(UInt64.self, forKey: .catalogRevision) ?? 0
+    }
 }
 
 struct DeviceDiagnosticReport: Codable, Sendable {
@@ -29,7 +41,8 @@ enum PairingSecrets {
     }
 
     static func validHex(_ value: String, bytes: Int) -> Bool {
-        value.utf8.count == bytes * 2 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        value.utf8.count == bytes * 2 &&
+            value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     static func equal(_ lhs: String, _ rhs: String) -> Bool {
@@ -41,9 +54,11 @@ enum PairingSecrets {
 
 enum PairingKeychain {
     private static func query(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "app.nearview.pairing",
-         kSecAttrAccount as String: account]
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "app.nearview.pairing",
+            kSecAttrAccount as String: account
+        ]
     }
 
     static func load(_ account: String) throws -> Data? {
@@ -83,7 +98,10 @@ enum PairingKeychain {
     }
 
     private static func error(_ status: OSStatus) -> NSError {
-        NSError(domain: NSOSStatusErrorDomain, code: Int(status),
-                userInfo: [NSLocalizedDescriptionKey: "无法安全保存或读取配对信息（钥匙串 \(status)）。"])
+        NSError(
+            domain: NSOSStatusErrorDomain,
+            code: Int(status),
+            userInfo: [NSLocalizedDescriptionKey: "无法安全保存或读取配对信息（钥匙串 \(status)）。"]
+        )
     }
 }
