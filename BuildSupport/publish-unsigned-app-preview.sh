@@ -4,9 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="llc2214926/mac-ios-stream"
 BRANCH="master"
-VERSION="0.3.1"
-BUILD_NUMBER="9"
-PREVIEW="preview.6"
+VERSION="0.4.0"
+BUILD_NUMBER="10"
+PREVIEW="preview.1"
 TAG="v${VERSION}-${PREVIEW}"
 OUTPUT="$ROOT/build/release/packages/$TAG"
 LOG_DIR="$ROOT/build/release/logs"
@@ -16,12 +16,14 @@ LICENSES_ZIP="$OUTPUT/Nearview-${VERSION}-third-party-licenses.zip"
 SUMS="$OUTPUT/SHA256SUMS.txt"
 NOTES="$OUTPUT/RELEASE-NOTES.txt"
 BUILD_ONLY=false
+REUSE_BUILD=false
 
 fail() { printf '发布已停止：%s\n' "$*" >&2; exit 1; }
 case "${1:-}" in
     "") ;;
     --build-only) BUILD_ONLY=true ;;
-    *) fail '用法：publish-unsigned-app-preview.sh [--build-only]' ;;
+    --reuse-build) REUSE_BUILD=true ;;
+    *) fail '用法：publish-unsigned-app-preview.sh [--build-only | --reuse-build]' ;;
 esac
 cd "$ROOT"
 
@@ -129,45 +131,72 @@ build_archive() {
     grep -E ' error:| warning:|ARCHIVE SUCCEEDED|BUILD SUCCEEDED' "$log" | tail -30 || true
 }
 
-build_archive ios 'Nearview iOS' 'generic/platform=iOS'
-build_archive mac 'Nearview Mac' 'generic/platform=macOS'
+verify_app_bundles() {
+    local ios_app="$1" mac_app="$2"
+    [[ -d "$ios_app" && -d "$mac_app" ]] || fail '缺少 iOS 或 Mac App bundle'
+    [[ ! -e "$ios_app/embedded.mobileprovision" ]] || fail 'iOS App 意外包含 provisioning profile'
+    [[ -f "$ios_app/Frameworks/MobileVLCKit.framework/MobileVLCKit" ]] || fail 'iOS App 缺少 MobileVLCKit'
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$ios_app/Info.plist")" == 'app.nearview.ios' ]] || fail 'iOS Bundle ID 不匹配'
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ios_app/Info.plist")" == "$VERSION" ]] || fail 'iOS App 版本不匹配'
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ios_app/Info.plist")" == "$BUILD_NUMBER" ]] || fail 'iOS App build number 不匹配'
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$mac_app/Contents/Info.plist")" == 'app.nearview.mac' ]] || fail 'Mac Bundle ID 不匹配'
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$mac_app/Contents/Info.plist")" == "$VERSION" ]] || fail 'Mac App 版本不匹配'
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$mac_app/Contents/Info.plist")" == "$BUILD_NUMBER" ]] || fail 'Mac App build number 不匹配'
+    lipo -verify_arch arm64 "$ios_app/Nearview iOS" >/dev/null || fail 'iOS App 缺少 arm64 可执行文件'
+    lipo -verify_arch arm64 "$mac_app/Contents/MacOS/Nearview Mac" >/dev/null || fail 'Mac App 缺少 arm64 可执行文件'
+    codesign --verify --deep --strict "$mac_app" || fail 'Mac App 代码签名校验失败'
+    local mac_entitlements ios_signature mac_signature
+    mac_entitlements="$(codesign -d --entitlements :- "$mac_app" 2>/dev/null || true)"
+    [[ "$mac_entitlements" == *'com.apple.security.app-sandbox'* ]] || fail 'Mac App 缺少 App Sandbox entitlement'
+    ios_signature="$(codesign -dv --verbose=2 "$ios_app" 2>&1 || true)"
+    [[ "$ios_signature" == *'code object is not signed at all'* ]] || fail 'iOS App 并非无签名构建'
+    mac_signature="$(codesign -dv --verbose=2 "$mac_app" 2>&1 || true)"
+    [[ "$mac_signature" != *'Authority=Developer ID Application:'* ]] || fail 'Mac App 意外使用了 Developer ID 分发签名'
+}
 
-IOS_APP="$STAGE/ios.xcarchive/Products/Applications/Nearview iOS.app"
-MAC_APP="$STAGE/mac.xcarchive/Products/Applications/Nearview Mac.app"
-[[ -d "$IOS_APP" && -d "$MAC_APP" ]] || fail 'Xcode Archive 中缺少 iOS 或 Mac App'
-[[ ! -e "$IOS_APP/embedded.mobileprovision" ]] || fail 'iOS Archive 意外包含 provisioning profile'
-[[ -f "$IOS_APP/Frameworks/MobileVLCKit.framework/MobileVLCKit" ]] || fail 'iOS App 缺少 MobileVLCKit'
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$IOS_APP/Info.plist")" == 'app.nearview.ios' ]] || fail 'iOS Bundle ID 不匹配'
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$IOS_APP/Info.plist")" == "$VERSION" ]] || fail 'iOS App 版本不匹配'
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$IOS_APP/Info.plist")" == "$BUILD_NUMBER" ]] || fail 'iOS App build number 不匹配'
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$MAC_APP/Contents/Info.plist")" == 'app.nearview.mac' ]] || fail 'Mac Bundle ID 不匹配'
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$MAC_APP/Contents/Info.plist")" == "$VERSION" ]] || fail 'Mac App 版本不匹配'
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$MAC_APP/Contents/Info.plist")" == "$BUILD_NUMBER" ]] || fail 'Mac App build number 不匹配'
-lipo -verify_arch arm64 "$IOS_APP/Nearview iOS" >/dev/null || fail 'iOS App 缺少 arm64 可执行文件'
-lipo -verify_arch arm64 "$MAC_APP/Contents/MacOS/Nearview Mac" >/dev/null || fail 'Mac App 缺少 arm64 可执行文件'
-codesign --force --sign - --timestamp=none --entitlements "$ROOT/BuildSupport/Mac.entitlements" "$MAC_APP" || fail 'Mac App 本地沙盒签名失败'
-codesign --verify --deep --strict "$MAC_APP" || fail 'Mac App 代码签名校验失败'
-MAC_ENTITLEMENTS="$(codesign -d --entitlements :- "$MAC_APP" 2>/dev/null || true)"
-[[ "$MAC_ENTITLEMENTS" == *'com.apple.security.app-sandbox'* ]] || fail 'Mac App 缺少 App Sandbox entitlement'
-IOS_SIGNATURE="$(codesign -dv --verbose=2 "$IOS_APP" 2>&1 || true)"
-[[ "$IOS_SIGNATURE" == *'code object is not signed at all'* ]] || fail 'iOS App 并非无签名构建'
-MAC_SIGNATURE="$(codesign -dv --verbose=2 "$MAC_APP" 2>&1 || true)"
-[[ "$MAC_SIGNATURE" != *'Authority=Developer ID Application:'* ]] || fail 'Mac App 意外使用了 Developer ID 分发签名'
+if [[ "$REUSE_BUILD" == true ]]; then
+    for existing in "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES"; do
+        [[ -f "$existing" ]] || fail "缺少已构建产物（请先运行 --build-only 或去掉 --reuse-build）：$existing"
+    done
+    grep -Fxq "源码标签：${TAG}" "$NOTES" || fail "现有 RELEASE-NOTES 标签与 ${TAG} 不一致；请重新构建"
+    grep -Fxq "源码提交：$(git rev-parse HEAD)" "$NOTES" || fail '现有构建产物对应的源码提交与当前 HEAD 不一致；请重新构建'
+    (
+        cd "$OUTPUT"
+        shasum -a 256 -c "$(basename "$SUMS")"
+    ) || fail '现有构建产物的 SHA256 校验失败'
+    unzip -tq "$MAC_ZIP" || fail 'Mac ZIP 校验失败'
+    unzip -tq "$IOS_IPA" || fail 'iOS IPA 校验失败'
+    unzip -tq "$LICENSES_ZIP" || fail '第三方许可证包校验失败'
+    VERIFY_DIR="$STAGE/verify-existing"
+    ditto -x -k "$MAC_ZIP" "$VERIFY_DIR/mac"
+    ditto -x -k "$IOS_IPA" "$VERIFY_DIR/ios"
+    verify_app_bundles "$VERIFY_DIR/ios/Payload/Nearview iOS.app" "$VERIFY_DIR/mac/Nearview Mac.app"
+    printf '已复用并校验通过现有构建产物（提交 %s）：\n' "$(git rev-parse --short HEAD)"
+    ls -lh "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES"
+else
+    build_archive ios 'Nearview iOS' 'generic/platform=iOS'
+    build_archive mac 'Nearview Mac' 'generic/platform=macOS'
 
-PAYLOAD="$STAGE/ipa/Payload"
-mkdir -p "$PAYLOAD" "$PACKAGE_STAGE"
-ditto "$IOS_APP" "$PAYLOAD/Nearview iOS.app"
-ditto -c -k --sequesterRsrc --keepParent "$MAC_APP" "$STAGED_MAC_ZIP"
-ditto -c -k --sequesterRsrc "$STAGE/ipa" "$STAGED_IOS_IPA"
-ditto -c -k --sequesterRsrc "$ROOT/ThirdParty" "$STAGED_LICENSES_ZIP"
-unzip -tq "$STAGED_MAC_ZIP" || fail 'Mac ZIP 校验失败'
-unzip -tq "$STAGED_IOS_IPA" || fail 'iOS IPA 校验失败'
-unzip -tq "$STAGED_LICENSES_ZIP" || fail '第三方许可证包校验失败'
-IOS_ARCHIVE_FILES="$(unzip -Z1 "$STAGED_IOS_IPA")" || fail 'IPA ZIP 目录读取失败'
-[[ "$IOS_ARCHIVE_FILES" == *'Payload/Nearview iOS.app/Frameworks/MobileVLCKit.framework/MobileVLCKit'* ]] || fail 'IPA 中缺少 MobileVLCKit.framework'
-[[ "$IOS_ARCHIVE_FILES" == *'Payload/Nearview iOS.app/Info.plist'* ]] || fail 'IPA 中缺少 App Info.plist'
+    IOS_APP="$STAGE/ios.xcarchive/Products/Applications/Nearview iOS.app"
+    MAC_APP="$STAGE/mac.xcarchive/Products/Applications/Nearview Mac.app"
+    [[ -d "$MAC_APP" ]] || fail 'Xcode Archive 中缺少 Mac App'
+    codesign --force --sign - --timestamp=none --entitlements "$ROOT/BuildSupport/Mac.entitlements" "$MAC_APP" || fail 'Mac App 本地沙盒签名失败'
+    verify_app_bundles "$IOS_APP" "$MAC_APP"
 
-cat >"$STAGED_NOTES" <<EOF
+    PAYLOAD="$STAGE/ipa/Payload"
+    mkdir -p "$PAYLOAD" "$PACKAGE_STAGE"
+    ditto "$IOS_APP" "$PAYLOAD/Nearview iOS.app"
+    ditto -c -k --sequesterRsrc --keepParent "$MAC_APP" "$STAGED_MAC_ZIP"
+    ditto -c -k --sequesterRsrc "$STAGE/ipa" "$STAGED_IOS_IPA"
+    ditto -c -k --sequesterRsrc "$ROOT/ThirdParty" "$STAGED_LICENSES_ZIP"
+    unzip -tq "$STAGED_MAC_ZIP" || fail 'Mac ZIP 校验失败'
+    unzip -tq "$STAGED_IOS_IPA" || fail 'iOS IPA 校验失败'
+    unzip -tq "$STAGED_LICENSES_ZIP" || fail '第三方许可证包校验失败'
+    IOS_ARCHIVE_FILES="$(unzip -Z1 "$STAGED_IOS_IPA")" || fail 'IPA ZIP 目录读取失败'
+    [[ "$IOS_ARCHIVE_FILES" == *'Payload/Nearview iOS.app/Frameworks/MobileVLCKit.framework/MobileVLCKit'* ]] || fail 'IPA 中缺少 MobileVLCKit.framework'
+    [[ "$IOS_ARCHIVE_FILES" == *'Payload/Nearview iOS.app/Info.plist'* ]] || fail 'IPA 中缺少 App Info.plist'
+
+    cat >"$STAGED_NOTES" <<EOF
 近映 ${VERSION}（build ${BUILD_NUMBER}）— 无签名测试预览版
 源码标签：${TAG}
 源码提交：$(git rev-parse HEAD)
@@ -178,17 +207,18 @@ cat >"$STAGED_NOTES" <<EOF
 
 MobileVLCKit 使用 LGPL 2.1。许可证文本随附件提供；分发方仍需自行确认 LGPL 对可替换/重新链接、对应源代码和许可告知的适用义务。
 EOF
-(
-    cd "$PACKAGE_STAGE"
-    shasum -a 256 "$(basename "$STAGED_MAC_ZIP")" "$(basename "$STAGED_IOS_IPA")" "$(basename "$STAGED_LICENSES_ZIP")" >"$(basename "$STAGED_SUMS")"
-    shasum -a 256 -c "$(basename "$STAGED_SUMS")"
-)
-promote_package_outputs
-printf '\n本地构建完成：\n'
-ls -lh "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES"
-IPA_ARCHIVE_FILES="$(unzip -Z1 "$IOS_IPA")" || fail 'IPA ZIP 目录读取失败'
-printf 'IPA 内 provisioning profile：'
-if [[ "$IPA_ARCHIVE_FILES" == *'embedded.mobileprovision'* ]]; then fail 'IPA 意外包含 provisioning profile'; else echo '无'; fi
+    (
+        cd "$PACKAGE_STAGE"
+        shasum -a 256 "$(basename "$STAGED_MAC_ZIP")" "$(basename "$STAGED_IOS_IPA")" "$(basename "$STAGED_LICENSES_ZIP")" >"$(basename "$STAGED_SUMS")"
+        shasum -a 256 -c "$(basename "$STAGED_SUMS")"
+    )
+    promote_package_outputs
+    printf '\n本地构建完成：\n'
+    ls -lh "$MAC_ZIP" "$IOS_IPA" "$LICENSES_ZIP" "$SUMS" "$NOTES"
+    IPA_ARCHIVE_FILES="$(unzip -Z1 "$IOS_IPA")" || fail 'IPA ZIP 目录读取失败'
+    printf 'IPA 内 provisioning profile：'
+    if [[ "$IPA_ARCHIVE_FILES" == *'embedded.mobileprovision'* ]]; then fail 'IPA 意外包含 provisioning profile'; else echo '无'; fi
+fi
 
 if [[ "$BUILD_ONLY" == true ]]; then
     keep_final_artifacts
