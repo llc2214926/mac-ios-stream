@@ -109,6 +109,10 @@ build_archive() {
     local archive="$STAGE/$platform.xcarchive"
     local derived="$STAGE/DerivedData-$platform"
     local log="$LOG_DIR/$TAG-$platform.log"
+    local -a extra_flags=()
+    if ! /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1; then
+        extra_flags+=('OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox')
+    fi
     printf '构建 %s Release（无分发签名），日志：%s\n' "$scheme" "$log"
     if ! TMPDIR=/tmp xcodebuild archive \
         -project "$ROOT/Nearview.xcodeproj" \
@@ -124,6 +128,7 @@ build_archive() {
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY='' \
         DEVELOPMENT_TEAM='' \
+        "${extra_flags[@]}" \
         archive >"$log" 2>&1; then
         grep -E ' error:| warning:|ARCHIVE FAILED|BUILD FAILED' "$log" | tail -60 || true
         fail "$scheme 构建失败；请查看 $log"
