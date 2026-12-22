@@ -198,7 +198,15 @@ private final class BrowserModel: ObservableObject {
     @Published private(set) var playlist: [PlayerPlaylistItem] = []
     @Published private(set) var currentPlaylistIndex: Int = 0
 
-    private let sessionPool = PinnedSessionPool()
+    private struct CachedDirectory {
+        let entries: [DirectoryEntry]
+        let revision: UInt64
+    }
+
+    @Published private(set) var entriesPath: [String] = []
+    private var directoryCache: [String: CachedDirectory] = [:]
+
+    private let sessionPool = PinnedSessionPool(requestTimeout: 4.5, resourceTimeout: 12)
     private var payload: PairingPayload?
     private var lastServerRevision: UInt64 = 0
     private var directoryTask: Task<Void, Never>?
@@ -344,7 +352,9 @@ private final class BrowserModel: ObservableObject {
         isConnected = false
         isLoadingDirectory = false
         entries = []
+        entriesPath = []
         breadcrumbs = []
+        directoryCache.removeAll()
         rootName = "近映"
         status = "未配对"
         errorMessage = nil
@@ -355,6 +365,7 @@ private final class BrowserModel: ObservableObject {
         connectionID = UUID()
         directoryTask?.cancel()
         heartbeatTask?.cancel()
+        sessionPool.invalidate()
         payload = connected
         payloadText = ""
         pairingErrorMessage = nil
@@ -362,8 +373,11 @@ private final class BrowserModel: ObservableObject {
         hasPairing = true
         breadcrumbs = []
         entries = []
+        entriesPath = []
+        directoryCache.removeAll()
         lastServerRevision = 0
-        loadDirectory()
+        NearviewDiagnosticLog.info("browser", "Activated profile endpoint=\(connected.host):\(connected.port) root=\(connected.rootName)")
+        loadDirectory(forceNetwork: true)
         startHeartbeat()
         pumpDownloadQueue()
     }
@@ -378,14 +392,26 @@ private final class BrowserModel: ObservableObject {
         do {
             return (try await performHTTP(candidate, url: url(candidate), method: method, body: body, maximumBytes: maximumBytes), candidate)
         } catch {
-            guard (error as NSError).domain == NSURLErrorDomain,
-                  !Task.isCancelled,
-                  let discovered = await PeerDiscovery().resolve(candidate) else {
+            let nsErr = error as NSError
+            guard nsErr.domain == NSURLErrorDomain, !Task.isCancelled else {
                 throw error
             }
-            try Task.checkCancellation()
-            let data = try await performHTTP(discovered, url: url(discovered), method: method, body: body, maximumBytes: maximumBytes)
-            return (data, discovered)
+            if let discovered = await PeerDiscovery().resolve(candidate) {
+                try Task.checkCancellation()
+                if discovered != candidate {
+                    NearviewDiagnosticLog.info("browser", "Bonjour updated endpoint \(candidate.host):\(candidate.port) -> \(discovered.host):\(discovered.port)")
+                    try? rememberEndpoint(discovered, replacing: candidate)
+                }
+                let data = try await performHTTP(discovered, url: url(discovered), method: method, body: body, maximumBytes: maximumBytes)
+                return (data, discovered)
+            }
+            // 若 mDNS 组播被路由器限流，但原单播地址仅因旧半开连接复位 (-1005) 失败，使用重置后的新连接快速重试一次
+            if nsErr.code == NSURLErrorNetworkConnectionLost {
+                try Task.checkCancellation()
+                let data = try await performHTTP(candidate, url: url(candidate), method: method, body: body, maximumBytes: maximumBytes)
+                return (data, candidate)
+            }
+            throw error
         }
     }
 
@@ -407,7 +433,18 @@ private final class BrowserModel: ObservableObject {
         request.setValue(candidate.basicAuthorizationHeader, forHTTPHeaderField: "Authorization")
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
 
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain,
+               [-1001, -1004, -1005, -1009].contains(nsErr.code) {
+                sessionPool.reset(matching: session)
+            }
+            throw error
+        }
         guard let http = response as? HTTPURLResponse else {
             throw BrowserError.invalidResponse
         }
@@ -424,14 +461,13 @@ private final class BrowserModel: ObservableObject {
     // MARK: - Directory Navigation
 
     func openSharedEntry(_ entry: DirectoryEntry) {
+        let base = entriesPath
         if entry.isDirectory {
-            sharedSearchText = ""
-            breadcrumbs.append(entry.name)
-            loadDirectory()
+            switchToDirectory(base + [entry.name])
         } else {
             let videoEntries = entries.filter { !$0.isDirectory }
             let items = videoEntries.map {
-                PlayerPlaylistItem.remote(pathComponents: breadcrumbs + [$0.name], name: $0.name)
+                PlayerPlaylistItem.remote(pathComponents: base + [$0.name], name: $0.name)
             }
             let targetIndex = videoEntries.firstIndex(of: entry) ?? 0
             presentPlaylist(items, startAt: targetIndex)
@@ -441,26 +477,47 @@ private final class BrowserModel: ObservableObject {
     func navigateToBreadcrumb(depth: Int) {
         guard depth >= 0, depth <= breadcrumbs.count else { return }
         guard depth != breadcrumbs.count else {
-            loadDirectory()
+            loadDirectory(forceNetwork: true)
             return
         }
+        switchToDirectory(Array(breadcrumbs.prefix(depth)))
+    }
+
+    private func switchToDirectory(_ targetPath: [String], forceNetwork: Bool = false) {
         sharedSearchText = ""
-        breadcrumbs = Array(breadcrumbs.prefix(depth))
-        loadDirectory()
+        breadcrumbs = targetPath
+        entriesPath = targetPath
+        let key = targetPath.joined(separator: "/")
+        if let cached = directoryCache[key] {
+            entries = cached.entries
+            errorMessage = nil
+            // 若 Mac 目录修订号未变，命中本地目录栈缓存后毫秒级直出，零网络等待
+            if !forceNetwork, lastServerRevision > 0, cached.revision == lastServerRevision {
+                directoryTask?.cancel()
+                isLoadingDirectory = false
+                directoryNeedsRetry = false
+                return
+            }
+        } else {
+            // 首次进入子目录立即清空旧列表，防止画面停留在旧目录导致假死感或连点拼出错误路径
+            entries = []
+        }
+        loadDirectory(forceNetwork: forceNetwork)
     }
 
     func refreshCurrentDirectory() async {
-        guard let candidate = payload else { return }
-        let id = connectionID
-        do {
-            try await pollStatusOnce(candidate, id: id)
-        } catch {}
-        loadDirectory()
+        await performDirectoryLoad(path: breadcrumbs, forceNetwork: true)
     }
 
-    func loadDirectory() {
+    func loadDirectory(forceNetwork: Bool = false) {
+        let targetPath = breadcrumbs
         directoryTask?.cancel()
-        let path = breadcrumbs
+        directoryTask = Task { [weak self] in
+            await self?.performDirectoryLoad(path: targetPath, forceNetwork: forceNetwork)
+        }
+    }
+
+    private func performDirectoryLoad(path: [String], forceNetwork: Bool) async {
         let id = connectionID
         let requestID = UUID()
         directoryRequestID = requestID
@@ -471,55 +528,97 @@ private final class BrowserModel: ObservableObject {
             status = "未配对"
             return
         }
+
+        let cacheKey = path.joined(separator: "/")
+        if !forceNetwork,
+           let cached = directoryCache[cacheKey],
+           lastServerRevision > 0,
+           cached.revision == lastServerRevision {
+            if breadcrumbs == path {
+                entries = cached.entries
+                entriesPath = path
+            }
+            isLoadingDirectory = false
+            directoryNeedsRetry = false
+            errorMessage = nil
+            return
+        }
+
         directoryNeedsRetry = false
         isLoadingDirectory = true
         errorMessage = nil
+        let startTime = ProcessInfo.processInfo.systemUptime
 
-        directoryTask = Task {
-            defer {
-                if !Task.isCancelled, connectionID == id, directoryRequestID == requestID {
-                    isLoadingDirectory = false
+        defer {
+            if !Task.isCancelled, connectionID == id, directoryRequestID == requestID {
+                isLoadingDirectory = false
+            }
+        }
+
+        do {
+            let (allEntries, endpoint) = try await VideoCatalog.loadDirectory(
+                path: path,
+                profile: candidate
+            ) { profile, offset in
+                do {
+                    return try await self.requestRemote(
+                        profile,
+                        url: { VideoCatalog.url(payload: $0, components: path, offset: offset) },
+                        maximumBytes: VideoCatalog.maximumBytes
+                    )
+                } catch BrowserError.http(404) where offset > 0 {
+                    throw VideoCatalog.DirectoryReadFailure.changed
                 }
             }
-            do {
-                let (allEntries, endpoint) = try await VideoCatalog.loadDirectory(
-                    path: path,
-                    profile: candidate
-                ) { profile, offset in
-                    do {
-                        return try await self.requestRemote(
-                            profile,
-                            url: { VideoCatalog.url(payload: $0, components: path, offset: offset) },
-                            maximumBytes: VideoCatalog.maximumBytes
-                        )
-                    } catch BrowserError.http(404) where offset > 0 {
-                        throw VideoCatalog.DirectoryReadFailure.changed
-                    }
-                }
-                try Task.checkCancellation()
-                guard connectionID == id, directoryRequestID == requestID else { return }
-                try rememberEndpoint(endpoint, replacing: candidate)
-                entries = allEntries.sorted { lhs, rhs in
-                    if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-                }
+            try Task.checkCancellation()
+            guard connectionID == id, directoryRequestID == requestID else { return }
+            try rememberEndpoint(endpoint, replacing: candidate)
+            let sorted = allEntries.sorted { lhs, rhs in
+                if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+            entries = sorted
+            entriesPath = path
+            directoryCache[cacheKey] = CachedDirectory(entries: sorted, revision: lastServerRevision)
+            isConnected = true
+            status = "已连接"
+            errorMessage = nil
+            let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startTime) * 1_000)
+            NearviewDiagnosticLog.info("browser", "Catalog loaded path=/\(cacheKey) items=\(sorted.count) ms=\(elapsedMs)")
+            pumpDownloadQueue()
+        } catch {
+            guard !Task.isCancelled, connectionID == id, directoryRequestID == requestID else { return }
+            let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startTime) * 1_000)
+            if case BrowserError.http(401) = error {
+                handleRevokedAuthorization(candidate)
+            } else if case VideoCatalog.DirectoryReadFailure.changed = error {
+                loadDirectory(forceNetwork: true)
+            } else if case BrowserError.http(404) = error {
+                // 404 说明 Mac 在线但该子文件夹已被移动/删除，绝不误判为 Mac 离线或死循环重试
+                directoryCache.removeValue(forKey: cacheKey)
                 isConnected = true
                 status = "已连接"
-                errorMessage = nil
-                pumpDownloadQueue()
-            } catch {
-                guard !Task.isCancelled, connectionID == id, directoryRequestID == requestID else { return }
-                if case BrowserError.http(401) = error {
-                    handleRevokedAuthorization(candidate)
-                } else if case VideoCatalog.DirectoryReadFailure.changed = error {
-                    loadDirectory()
+                directoryNeedsRetry = false
+                NearviewDiagnosticLog.error("browser", "Catalog 404 path=/\(cacheKey) ms=\(elapsedMs)")
+                if !path.isEmpty {
+                    let parent = Array(path.dropLast())
+                    let parentKey = parent.joined(separator: "/")
+                    breadcrumbs = parent
+                    entriesPath = parent
+                    entries = directoryCache[parentKey]?.entries ?? []
+                    loadDirectory(forceNetwork: true)
+                    errorMessage = "原文件夹在 Mac 上已移动或删除，已返回上一级。"
                 } else {
-                    isConnected = false
-                    status = "等待 Mac 共享"
-                    directoryNeedsRetry = true
-                    logFailure(error, operation: "directory listing")
-                    errorMessage = BrowserDiagnostics.failureMessage(error)
+                    entries = []
+                    entriesPath = []
+                    errorMessage = BrowserError.http(404).localizedDescription
                 }
+            } else {
+                isConnected = false
+                status = "等待 Mac 共享"
+                directoryNeedsRetry = true
+                logFailure(error, operation: "directory listing", context: "path=/\(cacheKey) ms=\(elapsedMs)")
+                errorMessage = BrowserDiagnostics.failureMessage(error)
             }
         }
     }
@@ -537,8 +636,15 @@ private final class BrowserModel: ObservableObject {
         guard connectionID == id else { return }
 
         let rootChanged = rootName != server.rootName
-        let revisionChanged = lastServerRevision != 0 && server.catalogRevision != lastServerRevision
+        let previousRev = lastServerRevision
+        let revisionChanged = previousRev != 0 && server.catalogRevision != previousRev
         lastServerRevision = server.catalogRevision
+
+        // 若首次拿到服务端 revision，补写当前目录缓存版本号以便后续秒级命中
+        let currentKey = breadcrumbs.joined(separator: "/")
+        if previousRev == 0, let existing = directoryCache[currentKey], existing.revision == 0 {
+            directoryCache[currentKey] = CachedDirectory(entries: existing.entries, revision: server.catalogRevision)
+        }
 
         try rememberEndpoint(
             endpoint.endpoint(host: endpoint.host, port: endpoint.port, rootName: server.rootName),
@@ -546,12 +652,20 @@ private final class BrowserModel: ObservableObject {
         )
         isConnected = true
         status = "已连接"
-        errorMessage = nil
+        if directoryNeedsRetry {
+            errorMessage = nil
+        }
 
         if rootChanged {
-            navigateToBreadcrumb(depth: 0)
-        } else if (directoryNeedsRetry || revisionChanged) && !isLoadingDirectory {
-            loadDirectory()
+            directoryCache.removeAll()
+            switchToDirectory([], forceNetwork: true)
+        } else if revisionChanged {
+            directoryCache.removeAll()
+            if !isLoadingDirectory {
+                loadDirectory(forceNetwork: true)
+            }
+        } else if directoryNeedsRetry && !isLoadingDirectory {
+            loadDirectory(forceNetwork: true)
         }
         pumpDownloadQueue()
     }
@@ -596,7 +710,9 @@ private final class BrowserModel: ObservableObject {
         isConnected = false
         isLoadingDirectory = false
         entries = []
+        entriesPath = []
         breadcrumbs = []
+        directoryCache.removeAll()
         rootName = "近映"
         status = "授权已失效"
         errorMessage = "Mac 已解除此设备配对或更换了设备，请重新扫描二维码。"
@@ -683,7 +799,7 @@ private final class BrowserModel: ObservableObject {
                     self.handleRevokedAuthorization(currentPayload)
                     return
                 }
-                self.logFailure(error, operation: "playback")
+                    self.logFailure(error, operation: "playback", context: "item=\(item.id)")
                 self.playerErrorMessage = BrowserDiagnostics.failureMessage(error)
             }
         }
@@ -735,12 +851,12 @@ private final class BrowserModel: ObservableObject {
                         self.handleRevokedAuthorization(currentPayload)
                         return
                     }
-                    logFailure(error, operation: "start playback")
+                    logFailure(error, operation: "start playback", context: "item=\(item.id)")
                     playerErrorMessage = BrowserDiagnostics.failureMessage(error)
                 }
             }
         } catch {
-            logFailure(error, operation: "prepare playback")
+            logFailure(error, operation: "prepare playback", context: "item=\(item.id)")
             playerErrorMessage = BrowserDiagnostics.failureMessage(error)
         }
     }
@@ -1077,29 +1193,34 @@ private final class BrowserModel: ObservableObject {
 
     // MARK: - Telemetry & Helpers
 
-    private func logFailure(_ error: Error, operation: String) {
+    private func logFailure(_ error: Error, operation: String, context: String? = nil) {
         let value = error as NSError
-        logger.error("\(operation, privacy: .public) failed: \(value.domain, privacy: .public) (\(value.code)) \(value.localizedDescription, privacy: .private)")
+        let endpointInfo = payload.map { "\($0.host):\($0.port)" } ?? "none"
+        let detail = [context, "endpoint=\(endpointInfo)", value.localizedDescription]
+            .compactMap { $0 }
+            .joined(separator: " | ")
+        logger.error("\(operation, privacy: .public) failed: \(value.domain, privacy: .public) (\(value.code)) \(detail, privacy: .private)")
+        NearviewDiagnosticLog.error("browser", "op=\(operation) domain=\(value.domain) code=\(value.code) \(detail)")
         guard let candidate = payload,
+              let url = candidate.url(pathComponents: ["__nearview_telemetry"]),
               let body = try? JSONEncoder().encode(DeviceDiagnosticReport(
                   eventID: UUID(),
                   operation: operation,
                   errorDomain: value.domain,
                   errorCode: value.code,
-                  message: String(value.localizedDescription.prefix(256))
+                  message: String(detail.prefix(256))
               )) else { return }
-        Task { [weak self] in
-            guard let self, self.matches(candidate) else { return }
-            do {
-                let (_, endpoint) = try await self.requestRemote(
-                    candidate,
-                    url: { $0.url(pathComponents: ["__nearview_telemetry"]) },
-                    method: "POST",
-                    body: body,
-                    maximumBytes: 64
-                )
-                try self.rememberEndpoint(endpoint, replacing: candidate)
-            } catch {}
+        // 使用独立一次性连接上报诊断，绝不与目录或心跳连接池争用连接
+        Task.detached(priority: .utility) {
+            let oneShot = PinnedSessionPool.makeOneShotSession(for: candidate, timeout: 3.0)
+            defer { oneShot.finishTasksAndInvalidate() }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(candidate.basicAuthorizationHeader, forHTTPHeaderField: "Authorization")
+            req.setValue("close", forHTTPHeaderField: "Connection")
+            _ = try? await oneShot.data(for: req)
         }
     }
 
@@ -1273,7 +1394,7 @@ private struct SharedLibraryTabView: View {
                             .lineLimit(2)
                         Spacer()
                         Button("重试") {
-                            model.loadDirectory()
+                            model.loadDirectory(forceNetwork: true)
                         }
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.bordered)
@@ -1406,12 +1527,12 @@ private struct SharedLibraryTabView: View {
                     SharedEntryRow(
                         entry: entry,
                         isDownloaded: !entry.isDirectory && model.localDownloadedNames.contains(entry.name),
-                        downloadTask: entry.isDirectory ? nil : model.downloadTask(forPath: model.breadcrumbs + [entry.name]),
+                        downloadTask: entry.isDirectory ? nil : model.downloadTask(forPath: model.entriesPath + [entry.name]),
                         onOpen: { model.openSharedEntry(entry) },
                         onDownload: {
                             model.enqueueDownload(
                                 name: entry.name,
-                                pathComponents: model.breadcrumbs + [entry.name],
+                                pathComponents: model.entriesPath + [entry.name],
                                 knownSize: entry.size
                             )
                         },

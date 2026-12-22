@@ -1,4 +1,59 @@
 import Foundation
+import OSLog
+
+/// iOS 本地持久化运行诊断日志（自动滚动写入 Library/Logs/Nearview/ios-YYYY-MM-DD.txt，兼顾系统 OSLog）。
+enum NearviewDiagnosticLog {
+    private static let queue = DispatchQueue(label: "app.nearview.ios.diag-log", qos: .utility)
+    private static let osLogger = Logger(subsystem: "app.nearview.ios", category: "diagnostics")
+    private static let maxFileBytes: UInt64 = 5 * 1_024 * 1_024
+
+    static func info(_ category: String, _ message: String) {
+        osLogger.info("[\(category, privacy: .public)] \(message, privacy: .public)")
+        append(level: "INFO", category: category, message: message)
+    }
+
+    static func error(_ category: String, _ message: String) {
+        osLogger.error("[\(category, privacy: .public)] \(message, privacy: .public)")
+        append(level: "ERROR", category: category, message: message)
+    }
+
+    private static func append(level: String, category: String, message: String) {
+        let now = Date()
+        queue.async {
+            do {
+                let fm = FileManager.default
+                let dir = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("Logs", isDirectory: true)
+                    .appendingPathComponent("Nearview", isDirectory: true)
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let stamp = formatTimestamp(now)
+                let file = dir.appendingPathComponent("ios-\(stamp.prefix(10)).txt")
+                if !fm.fileExists(atPath: file.path) {
+                    _ = fm.createFile(atPath: file.path, contents: nil)
+                }
+                let size = ((try? fm.attributesOfItem(atPath: file.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+                guard size < maxFileBytes else { return }
+                let handle = try FileHandle(forWritingTo: file)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                let clean = message.replacingOccurrences(of: "\r", with: "\\r")
+                    .replacingOccurrences(of: "\n", with: "\\n")
+                if let data = "\(stamp) [\(level)] [\(category)] \(clean)\n".data(using: .utf8) {
+                    try handle.write(contentsOf: data)
+                }
+            } catch {}
+        }
+    }
+
+    private static func formatTimestamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS Z"
+        return formatter.string(from: date)
+    }
+}
 
 enum LocalVideoError: LocalizedError {
     case invalidName

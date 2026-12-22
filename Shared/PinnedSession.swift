@@ -89,6 +89,13 @@ final class PinnedSessionPool: @unchecked Sendable {
     private let lock = NSLock()
     private var currentKey: EndpointKey?
     private var currentSession: URLSession?
+    private let requestTimeout: TimeInterval
+    private let resourceTimeout: TimeInterval
+
+    init(requestTimeout: TimeInterval = 4.5, resourceTimeout: TimeInterval = 12) {
+        self.requestTimeout = requestTimeout
+        self.resourceTimeout = resourceTimeout
+    }
 
     func session(for payload: PairingPayload) -> URLSession {
         let key = EndpointKey(host: payload.host, port: payload.port, pin: payload.certificateSHA256)
@@ -97,29 +104,52 @@ final class PinnedSessionPool: @unchecked Sendable {
         if currentKey == key, let existing = currentSession {
             return existing
         }
-        currentSession?.finishTasksAndInvalidate()
+        let previous = currentSession
+        let session = Self.buildSession(for: payload, requestTimeout: requestTimeout, resourceTimeout: resourceTimeout)
+        currentKey = key
+        currentSession = session
+        previous?.finishTasksAndInvalidate()
+        return session
+    }
+
+    /// 当发生网络超时或半开连接复位时，立即丢弃旧连接池并按需重建，防止下次重试继续复用死连接。
+    func reset(matching failedSession: URLSession? = nil) {
+        let old: URLSession? = lock.withLock {
+            if let failedSession, let existing = currentSession, existing !== failedSession {
+                return nil
+            }
+            let prev = currentSession
+            currentSession = nil
+            currentKey = nil
+            return prev
+        }
+        old?.invalidateAndCancel()
+    }
+
+    func invalidate() {
+        reset(matching: nil)
+    }
+
+    static func makeOneShotSession(for payload: PairingPayload, timeout: TimeInterval = 3.5) -> URLSession {
+        buildSession(for: payload, requestTimeout: timeout, resourceTimeout: timeout + 1.5, maxConnections: 1)
+    }
+
+    private static func buildSession(
+        for payload: PairingPayload,
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval,
+        maxConnections: Int = 6
+    ) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 30
-        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        config.httpMaximumConnectionsPerHost = maxConnections
         config.httpShouldUsePipelining = false
         config.urlCache = nil
         config.connectionProxyDictionary = [:]
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         let delegate = PinnedSessionDelegate(pin: payload.certificateSHA256, host: payload.host, port: payload.port)
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        currentKey = key
-        currentSession = session
-        return session
-    }
-
-    func invalidate() {
-        lock.lock()
-        let old = currentSession
-        currentSession = nil
-        currentKey = nil
-        lock.unlock()
-        old?.invalidateAndCancel()
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 }
 

@@ -61,6 +61,8 @@ final class VideoIndex: @unchecked Sendable {
 
     private var nodes: [String: Node] = [:]
     private var published: [String: PublishedDirectory] = [:]
+    private var existingPaths: Set<String> = []
+    private static let emptyCatalogData: Data = (try? JSONEncoder().encode(VideoCatalog(entries: []))) ?? Data()
     private var currentRevision: UInt64 = 1
 
     private var stream: FSEventStreamRef?
@@ -85,13 +87,18 @@ final class VideoIndex: @unchecked Sendable {
 
     func catalogPage(path: String, offset: Int, offsetProvided: Bool) -> (data: Data, requiresPaginationUpgrade: Bool)? {
         stateLock.withLock {
-            guard !stopped, let directory = published[path], let page = directory.pages[offset] else {
-                return nil
+            guard !stopped else { return nil }
+            if let directory = published[path], let page = directory.pages[offset] {
+                if !offsetProvided && directory.hasMultiplePages {
+                    return (page, true)
+                }
+                return (page, false)
             }
-            if !offsetProvided && directory.hasMultiplePages {
-                return (page, true)
+            // 若用户当前停留在某个真实存在的子目录，而该目录下的视频刚被移空，返回空目录而非 404
+            if offset == 0, existingPaths.contains(path), !Self.emptyCatalogData.isEmpty {
+                return (Self.emptyCatalogData, false)
             }
-            return (page, false)
+            return nil
         }
     }
 
@@ -224,6 +231,7 @@ final class VideoIndex: @unchecked Sendable {
             let current = rootDescriptor
             rootDescriptor = -1
             published.removeAll()
+            existingPaths.removeAll()
             return current
         }
         if fdToClose >= 0 {
@@ -359,8 +367,10 @@ private extension VideoIndex {
         nodes.removeAll(keepingCapacity: true)
         var staged: [String: PublishedDirectory] = [:]
         try buildSubtree("", into: &staged)
+        let knownPaths = Set(nodes.keys)
         stateLock.withLock {
             published = staged
+            existingPaths = knownPaths
             currentRevision &+= 1
         }
     }
@@ -554,8 +564,9 @@ private extension VideoIndex {
                 dirty.removeAll()
                 continue
             }
-            guard normalized == root.path || normalized.hasPrefix(root.path + "/") else { continue }
-            let relative = normalized == root.path ? "" : String(normalized.dropFirst(root.path.count + 1))
+            let rootPrefix = root.path == "/" ? "/" : root.path + "/"
+            guard normalized == root.path || normalized.hasPrefix(rootPrefix) else { continue }
+            let relative = normalized == root.path ? "" : String(normalized.dropFirst(rootPrefix.count))
             if relative.split(separator: "/").contains(where: { $0.hasPrefix(".") }) { continue }
 
             var knownParent = parent(of: relative)
@@ -620,9 +631,11 @@ private extension VideoIndex {
                         removed.insert(path)
                     }
                 }
+                let knownPaths = Set(nodes.keys)
                 stateLock.withLock {
                     for dead in removed { published.removeValue(forKey: dead) }
                     for (k, v) in staged { published[k] = v }
+                    existingPaths = knownPaths
                     currentRevision &+= 1
                 }
             }
@@ -631,7 +644,10 @@ private extension VideoIndex {
             return
         } catch {
             needsRebuild = true
-            stateLock.withLock { published.removeAll() }
+            stateLock.withLock {
+                published.removeAll()
+                existingPaths.removeAll()
+            }
             onFailure("视频目录无法继续访问：" + error.localizedDescription)
         }
     }

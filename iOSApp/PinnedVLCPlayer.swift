@@ -47,8 +47,10 @@ private enum LocalHTTPParser {
             guard data.count <= 16_384 else { throw StreamProxyError.invalidRemoteResponse }
             return nil
         }
-        guard marker.upperBound <= 16_384,
-              let headerText = String(data: data[..<marker.lowerBound], encoding: .ascii) else {
+        let headerByteCount = data.distance(from: data.startIndex, to: marker.lowerBound)
+        let headerEndOffset = headerByteCount + 4
+        guard headerEndOffset <= 16_384,
+              let headerText = String(data: data[data.startIndex..<marker.lowerBound], encoding: .isoLatin1) else {
             throw StreamProxyError.invalidRemoteResponse
         }
         let lines = headerText.components(separatedBy: "\r\n")
@@ -80,33 +82,38 @@ private enum LocalHTTPParser {
             method: method,
             headers: headers,
             prefersKeepAlive: keepAlive,
-            consumedBytes: marker.upperBound
+            consumedBytes: headerEndOffset
         )
     }
 }
 
-/// 零逐字节开销的 URLSessionDataDelegate 分片拉取器：直接接收底层 CFNetwork 聚合 Data 块并流式回调。
+/// 零逐字节开销的 URLSessionDataDelegate 分片拉取器：
+/// - 选用 512 KiB ~ 2 MiB 短分窗，绝不调用 `dataTask.suspend()` 占死 URLSession Keep-Alive 连接池；
+/// - 单锁状态机保证同一任务最多只有一个 `drainLoop` 顺序向本地播放器写流，杜绝字节乱序或重复。
 private final class UpstreamChunkTask: PinnedSessionDelegate, URLSessionDataDelegate, @unchecked Sendable {
+    private enum DrainStep {
+        case chunk(Data)
+        case finish(Result<Int64, Error>)
+        case idle
+    }
+
     private let expectedLower: Int64
     private let expectedUpper: Int64
     private let totalLength: Int64
     private let expectedValidator: NearviewSourceVersion.Validator?
-    private let onChunk: @Sendable (Data) async throws -> Void
+    private let onNetworkData: @Sendable (Int64, Data) -> Void
+    private let onDeliverChunk: @Sendable (Data) async throws -> Void
 
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Int64, Error>?
     private var dataTask: URLSessionDataTask?
     private var pendingChunks: [Data] = []
     private var isDraining = false
-    private var bufferedBytes = 0
-    private var receivedBytes: Int64 = 0
+    private var networkReceivedBytes: Int64 = 0
+    private var deliveredBytes: Int64 = 0
     private var completedFromNetwork = false
     private var networkError: Error?
     private var finished = false
-    private var taskSuspended = false
-
-    private static let highWatermark = 4 * 1_024 * 1_024
-    private static let lowWatermark = 1 * 1_024 * 1_024
 
     init(
         payload: PairingPayload,
@@ -114,14 +121,20 @@ private final class UpstreamChunkTask: PinnedSessionDelegate, URLSessionDataDele
         upper: Int64,
         totalLength: Int64,
         expectedValidator: NearviewSourceVersion.Validator?,
-        onChunk: @escaping @Sendable (Data) async throws -> Void
+        onNetworkData: @escaping @Sendable (Int64, Data) -> Void,
+        onDeliverChunk: @escaping @Sendable (Data) async throws -> Void
     ) {
         self.expectedLower = lower
         self.expectedUpper = upper
         self.totalLength = totalLength
         self.expectedValidator = expectedValidator
-        self.onChunk = onChunk
+        self.onNetworkData = onNetworkData
+        self.onDeliverChunk = onDeliverChunk
         super.init(pin: payload.certificateSHA256, host: payload.host, port: payload.port)
+    }
+
+    var currentDeliveredBytes: Int64 {
+        lock.withLock { deliveredBytes }
     }
 
     func execute(using session: URLSession, request: URLRequest) async throws -> Int64 {
@@ -181,22 +194,20 @@ private final class UpstreamChunkTask: PinnedSessionDelegate, URLSessionDataDele
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !data.isEmpty else { return }
         var shouldStartDrain = false
-        lock.lock()
-        if finished {
-            lock.unlock()
-            return
+        var chunkOffset: Int64 = 0
+        let accepted: Bool = lock.withLock {
+            guard !finished else { return false }
+            chunkOffset = expectedLower + networkReceivedBytes
+            networkReceivedBytes += Int64(data.count)
+            pendingChunks.append(data)
+            if !isDraining {
+                isDraining = true
+                shouldStartDrain = true
+            }
+            return true
         }
-        pendingChunks.append(data)
-        bufferedBytes += data.count
-        if bufferedBytes >= Self.highWatermark, !taskSuspended {
-            taskSuspended = true
-            dataTask.suspend()
-        }
-        if !isDraining {
-            isDraining = true
-            shouldStartDrain = true
-        }
-        lock.unlock()
+        guard accepted else { return }
+        onNetworkData(chunkOffset, data)
 
         if shouldStartDrain {
             Task { await self.drainLoop() }
@@ -204,19 +215,16 @@ private final class UpstreamChunkTask: PinnedSessionDelegate, URLSessionDataDele
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        var shouldStartDrain = false
-        lock.lock()
-        if finished {
-            lock.unlock()
-            return
+        let shouldStartDrain: Bool = lock.withLock {
+            guard !finished else { return false }
+            completedFromNetwork = true
+            networkError = error
+            if !isDraining {
+                isDraining = true
+                return true
+            }
+            return false
         }
-        completedFromNetwork = true
-        networkError = error
-        if !isDraining {
-            isDraining = true
-            shouldStartDrain = true
-        }
-        lock.unlock()
 
         if shouldStartDrain {
             Task { await self.drainLoop() }
@@ -225,51 +233,41 @@ private final class UpstreamChunkTask: PinnedSessionDelegate, URLSessionDataDele
 
     private func drainLoop() async {
         while true {
-            let nextChunk: Data? = lock.withLock {
-                if finished { return nil }
-                guard !pendingChunks.isEmpty else { return nil }
-                let chunk = pendingChunks.removeFirst()
-                bufferedBytes -= chunk.count
-                if taskSuspended && bufferedBytes <= Self.lowWatermark {
-                    taskSuspended = false
-                    dataTask?.resume()
+            let step: DrainStep = lock.withLock {
+                if finished { return .idle }
+                if !pendingChunks.isEmpty {
+                    return .chunk(pendingChunks.removeFirst())
                 }
-                return chunk
+                guard completedFromNetwork else {
+                    isDraining = false
+                    return .idle
+                }
+                let expectedCount = expectedUpper - expectedLower + 1
+                if let networkError {
+                    return .finish(.failure(networkError))
+                } else if deliveredBytes == expectedCount && networkReceivedBytes == expectedCount {
+                    return .finish(.success(deliveredBytes))
+                } else {
+                    return .finish(.failure(URLError(.networkConnectionLost)))
+                }
             }
 
-            if let nextChunk {
+            switch step {
+            case .idle:
+                return
+            case .chunk(let chunk):
                 do {
-                    try await onChunk(nextChunk)
+                    try await onDeliverChunk(chunk)
                     lock.withLock {
-                        receivedBytes += Int64(nextChunk.count)
+                        deliveredBytes += Int64(chunk.count)
                     }
                 } catch {
                     abort(error)
                     return
                 }
-            } else {
-                let doneState: Result<Int64, Error>? = lock.withLock {
-                    if finished { return nil }
-                    if !pendingChunks.isEmpty { return nil }
-                    guard completedFromNetwork else {
-                        isDraining = false
-                        return nil
-                    }
-                    let expectedCount = expectedUpper - expectedLower + 1
-                    if let networkError {
-                        return .failure(networkError)
-                    } else if receivedBytes == expectedCount {
-                        return .success(receivedBytes)
-                    } else {
-                        return .failure(URLError(.networkConnectionLost))
-                    }
-                }
-                if let doneState {
-                    complete(doneState)
-                    return
-                }
-                let stillDraining = lock.withLock { isDraining && !finished }
-                if !stillDraining { return }
+            case .finish(let result):
+                complete(result)
+                return
             }
         }
     }
@@ -279,20 +277,16 @@ private final class UpstreamChunkTask: PinnedSessionDelegate, URLSessionDataDele
     }
 
     private func complete(_ result: Result<Int64, Error>) {
-        let (pendingContinuation, taskToCancel, wasSuspended): (CheckedContinuation<Int64, Error>?, URLSessionDataTask?, Bool) = lock.withLock {
-            guard !finished else { return (nil, nil, false) }
+        let (pendingContinuation, taskToCancel): (CheckedContinuation<Int64, Error>?, URLSessionDataTask?) = lock.withLock {
+            guard !finished else { return (nil, nil) }
             finished = true
+            isDraining = false
             pendingChunks.removeAll()
             let cont = continuation
             let t = dataTask
-            let susp = taskSuspended
             continuation = nil
             dataTask = nil
-            taskSuspended = false
-            return (cont, t, susp)
-        }
-        if wasSuspended {
-            taskToCancel?.resume()
+            return (cont, t)
         }
         taskToCancel?.cancel()
         pendingContinuation?.resume(with: result)
@@ -301,34 +295,14 @@ private final class UpstreamChunkTask: PinnedSessionDelegate, URLSessionDataDele
 
 private struct ClientSocketClosedError: Error {}
 
-private final class LockedOffset: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Int64
-
-    init(_ initial: Int64 = 0) {
-        self.value = initial
-    }
-
-    func advance(by delta: Int64) -> Int64 {
-        lock.withLock {
-            let current = value
-            value += delta
-            return current
-        }
-    }
-
-    var current: Int64 {
-        lock.withLock { value }
-    }
-}
-
 /// 本地 127.0.0.1 HTTP/1.1 Keep-Alive 流媒体代理（同时服务 AVPlayer 与 MobileVLCKit）：
-/// - 支持最多 64 路并发本地 Range 探测与连接复用；
-/// - 远端采用 16 MiB 滑动分窗 + Keep-Alive TLS 连接池 + 多区间 LRU 内存缓存；
-/// - 严格区分“播放器本地主动断开探测连接”与“远端 Mac 真实故障”，彻底根除拖动/加载误杀播放器的问题。
+/// - 支持最多 64 路并发本地 Range 探测与连接复用，修复 Data 切片下标并实时监听本地连接提前关闭；
+/// - 远端采用首窗 512 KiB / 稳态 2 MiB 短分窗 + Keep-Alive TLS 连接池 + 多区间 LRU 内存缓存，绝不挂起占死连接池；
+/// - 首包合并拉取前 256 KiB 元数据与文件头，使 AVPlayer 的 bytes=0-1 与头部探测毫秒级命中内存。
 final class LocalMediaProxy: @unchecked Sendable {
-    private static let upstreamWindowSize: Int64 = 16 * 1_024 * 1_024
-    private static let smallProbePrefetchSize: Int64 = 1 * 1_024 * 1_024
+    private static let initialWindowSize: Int64 = 512 * 1_024
+    private static let steadyWindowSize: Int64 = 2 * 1_024 * 1_024
+    private static let bootstrapPrefetchBytes: Int64 = 256 * 1_024
     private static let maxLocalClients = 64
 
     private final class ProxyClient: @unchecked Sendable {
@@ -336,10 +310,20 @@ final class LocalMediaProxy: @unchecked Sendable {
         let connection: NWConnection
         var buffer = Data()
         var activeTask: Task<Void, Never>?
+        var isReceiving = false
+        var peerClosedRead = false
         var closed = false
 
         init(_ connection: NWConnection) {
             self.connection = connection
+        }
+
+        func consumePrefix(_ count: Int) {
+            if count >= buffer.count {
+                buffer = Data()
+            } else {
+                buffer = Data(buffer.dropFirst(count))
+            }
         }
     }
 
@@ -394,9 +378,9 @@ final class LocalMediaProxy: @unchecked Sendable {
 
     private static func makeSession(for payload: PairingPayload) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForRequest = 8
         config.timeoutIntervalForResource = 0
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 8
         config.httpShouldUsePipelining = false
         config.urlCache = nil
         config.connectionProxyDictionary = [:]
@@ -559,7 +543,8 @@ final class LocalMediaProxy: @unchecked Sendable {
         if !client.buffer.isEmpty {
             do {
                 if let req = try LocalHTTPParser.parse(client.buffer, expectedPath: expectedLocalPath) {
-                    client.buffer.removeFirst(req.consumedBytes)
+                    client.consumePrefix(req.consumedBytes)
+                    armReceiveIfNeeded(client)
                     dispatchRequest(req, for: client)
                     return
                 }
@@ -568,26 +553,42 @@ final class LocalMediaProxy: @unchecked Sendable {
                 return
             }
         }
+        if client.peerClosedRead {
+            closeClient(client)
+            return
+        }
+        armReceiveIfNeeded(client)
+    }
+
+    private func armReceiveIfNeeded(_ client: ProxyClient) {
+        guard !stopped, !client.closed, !client.isReceiving, !client.peerClosedRead else { return }
+        client.isReceiving = true
         client.connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self, weak client] data, _, complete, error in
             guard let self, let client, !self.stopped, !client.closed else { return }
+            client.isReceiving = false
             if error != nil {
                 self.closeClient(client)
                 return
             }
             if let data, !data.isEmpty {
+                if client.buffer.count + data.count > 32_768 {
+                    self.closeClient(client)
+                    return
+                }
                 client.buffer.append(data)
             }
-            do {
-                if let req = try LocalHTTPParser.parse(client.buffer, expectedPath: self.expectedLocalPath) {
-                    client.buffer.removeFirst(req.consumedBytes)
-                    self.dispatchRequest(req, for: client)
-                } else if complete {
+            if complete {
+                client.peerClosedRead = true
+                // 播放器主动关闭探测连接时，立即取消进行中的上游分片拉取，释放连接池
+                if client.activeTask != nil || client.buffer.isEmpty {
                     self.closeClient(client)
-                } else {
-                    self.readNextRequest(client)
+                    return
                 }
-            } catch {
-                self.closeClient(client)
+            }
+            if client.activeTask == nil {
+                self.readNextRequest(client)
+            } else if !client.peerClosedRead {
+                self.armReceiveIfNeeded(client)
             }
         }
     }
@@ -599,7 +600,7 @@ final class LocalMediaProxy: @unchecked Sendable {
             self.serverQueue.async { [weak self, weak client] in
                 guard let self, let client, !client.closed else { return }
                 client.activeTask = nil
-                if keepOpen && request.prefersKeepAlive && !self.stopped {
+                if keepOpen && request.prefersKeepAlive && !self.stopped && (!client.peerClosedRead || !client.buffer.isEmpty) {
                     self.readNextRequest(client)
                 } else {
                     self.closeClient(client)
@@ -654,6 +655,7 @@ final class LocalMediaProxy: @unchecked Sendable {
             headersSent = true
 
             var cursor = bounds.lower
+            var isFirstUpstreamWindow = true
             while cursor <= bounds.upper {
                 try Task.checkCancellation()
                 if let cached = memoryBuffer.read(from: cursor, through: bounds.upper) {
@@ -661,17 +663,9 @@ final class LocalMediaProxy: @unchecked Sendable {
                     cursor += Int64(cached.count)
                     continue
                 }
-                // 对极小头部探测（如 AVPlayer 首包 bytes=0-1）顺带预热前 1 MiB 缓存，减少往返次数
-                if bounds.upper - cursor < 64 * 1_024, cursor < Self.smallProbePrefetchSize {
-                    let prefetchUpper = min(totalSize - 1, cursor + Self.smallProbePrefetchSize - 1)
-                    try await warmCacheWindow(lower: cursor, upper: prefetchUpper, totalLength: totalSize)
-                    if let cached = memoryBuffer.read(from: cursor, through: bounds.upper) {
-                        try await sendToLocalClient(cached, over: connection)
-                        cursor += Int64(cached.count)
-                        continue
-                    }
-                }
-                let windowUpper = min(bounds.upper, cursor + Self.upstreamWindowSize - 1)
+                let stepSize = isFirstUpstreamWindow ? Self.initialWindowSize : Self.steadyWindowSize
+                isFirstUpstreamWindow = false
+                let windowUpper = min(bounds.upper, cursor + stepSize - 1)
                 let streamed = try await streamUpstreamWindow(
                     lower: cursor,
                     upper: windowUpper,
@@ -718,6 +712,7 @@ final class LocalMediaProxy: @unchecked Sendable {
             return existing
         }
 
+        let startUptime = ProcessInfo.processInfo.systemUptime
         var attempt = 0
         var didTryBonjour = false
         while true {
@@ -726,34 +721,53 @@ final class LocalMediaProxy: @unchecked Sendable {
             guard let originURL = payload.url(pathComponents: pathComponents) else {
                 throw StreamProxyError.invalidRemoteResponse
             }
+            // 一次请求同时拉取文件总长度与前 256 KiB 视频头（ftyp/moov），省去额外 HEAD 往返并预热内存缓存
             var request = URLRequest(url: originURL)
-            request.httpMethod = "HEAD"
+            request.httpMethod = "GET"
             request.setValue(payload.basicAuthorizationHeader, forHTTPHeaderField: "Authorization")
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+            request.setValue("bytes=0-\(Self.bootstrapPrefetchBytes - 1)", forHTTPHeaderField: "Range")
             do {
-                let (_, response) = try await session.data(for: request)
+                let (headChunk, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else {
                     throw StreamProxyError.invalidRemoteResponse
                 }
-                guard http.statusCode == 200 else {
+                guard http.statusCode == 206 || http.statusCode == 200 else {
                     throw StreamProxyError.remoteStatus(http.statusCode)
                 }
-                guard let lenStr = http.value(forHTTPHeaderField: "Content-Length"),
-                      let len = Int64(lenStr), len > 0 else {
+                let totalLen: Int64?
+                if http.statusCode == 206,
+                   let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+                   let slash = contentRange.lastIndex(of: "/") {
+                    totalLen = Int64(contentRange[contentRange.index(after: slash)...].trimmingCharacters(in: .whitespaces))
+                } else {
+                    totalLen = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
+                }
+                guard let len = totalLen, len > 0 else {
                     throw StreamProxyError.missingFileLength
                 }
                 let mime = http.value(forHTTPHeaderField: "Content-Type") ?? cachedContentType
                 let validator = NearviewSourceVersion.validator(http)
                 memoryBuffer.setFileLength(len)
+                if !headChunk.isEmpty {
+                    memoryBuffer.store(headChunk, at: 0)
+                    recordTransferred(headChunk.count)
+                }
                 stateLock.withLock {
                     cachedFileLength = len
                     cachedContentType = mime
                     cachedValidator = validator
                 }
+                let ms = Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1_000)
+                NearviewDiagnosticLog.info("proxy", "Bootstrap ok size=\(len) prefetched=\(headChunk.count) ms=\(ms)")
                 return (len, mime, validator)
             } catch {
-                if !didTryBonjour, (error as NSError).domain == NSURLErrorDomain, !Task.isCancelled {
+                let nsErr = error as NSError
+                if nsErr.domain == NSURLErrorDomain, [-1001, -1004, -1005, -1009].contains(nsErr.code) {
+                    resetUpstreamSession(matching: session)
+                }
+                if !didTryBonjour, nsErr.domain == NSURLErrorDomain, !Task.isCancelled {
                     didTryBonjour = true
                     if let resolved = await PeerDiscovery().resolve(payload) {
                         updateEndpoint(resolved)
@@ -769,6 +783,16 @@ final class LocalMediaProxy: @unchecked Sendable {
         }
     }
 
+    private func resetUpstreamSession(matching failedSession: URLSession) {
+        let oldSession: URLSession? = stateLock.withLock {
+            guard upstreamSession === failedSession else { return nil }
+            let previous = upstreamSession
+            upstreamSession = Self.makeSession(for: currentPayload)
+            return previous
+        }
+        oldSession?.invalidateAndCancel()
+    }
+
     private func updateEndpoint(_ updated: PairingPayload) {
         let oldSession: URLSession? = stateLock.withLock {
             guard updated != currentPayload else { return nil }
@@ -779,32 +803,6 @@ final class LocalMediaProxy: @unchecked Sendable {
         }
         oldSession?.finishTasksAndInvalidate()
         onEndpointUpdated?(updated)
-    }
-
-    private func warmCacheWindow(lower: Int64, upper: Int64, totalLength: Int64) async throws {
-        let (payload, session, validator) = stateLock.withLock { (currentPayload, upstreamSession, cachedValidator) }
-        guard let originURL = payload.url(pathComponents: pathComponents) else { return }
-        var request = URLRequest(url: originURL)
-        request.httpMethod = "GET"
-        request.setValue(payload.basicAuthorizationHeader, forHTTPHeaderField: "Authorization")
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        request.setValue("bytes=\(lower)-\(upper)", forHTTPHeaderField: "Range")
-        NearviewSourceVersion.apply(validator, to: &request)
-
-        let writeCursor = LockedOffset(lower)
-        let task = UpstreamChunkTask(
-            payload: payload,
-            lower: lower,
-            upper: upper,
-            totalLength: totalLength,
-            expectedValidator: validator
-        ) { [weak self] chunk in
-            guard let self else { throw CancellationError() }
-            let offset = writeCursor.advance(by: Int64(chunk.count))
-            self.memoryBuffer.store(chunk, at: offset)
-            self.recordTransferred(chunk.count)
-        }
-        _ = try? await task.execute(using: session, request: request)
     }
 
     private func streamUpstreamWindow(
@@ -821,6 +819,11 @@ final class LocalMediaProxy: @unchecked Sendable {
         while fetched < totalNeeded {
             try Task.checkCancellation()
             let curLower = lower + fetched
+            if let cached = memoryBuffer.read(from: curLower, through: upper) {
+                try await sendToLocalClient(cached, over: connection)
+                fetched += Int64(cached.count)
+                continue
+            }
             let (payload, session, validator) = stateLock.withLock { (currentPayload, upstreamSession, cachedValidator) }
             guard let originURL = payload.url(pathComponents: pathComponents) else {
                 throw StreamProxyError.invalidRemoteResponse
@@ -832,22 +835,23 @@ final class LocalMediaProxy: @unchecked Sendable {
             request.setValue("bytes=\(curLower)-\(upper)", forHTTPHeaderField: "Range")
             NearviewSourceVersion.apply(validator, to: &request)
 
-            let taskFetched = LockedOffset(0)
-
             let chunkTask = UpstreamChunkTask(
                 payload: payload,
                 lower: curLower,
                 upper: upper,
                 totalLength: totalLength,
-                expectedValidator: validator
-            ) { [weak self] chunk in
-                guard let self else { throw CancellationError() }
-                try Task.checkCancellation()
-                let chunkOffset = curLower + taskFetched.advance(by: Int64(chunk.count))
-                self.memoryBuffer.store(chunk, at: chunkOffset)
-                self.recordTransferred(chunk.count)
-                try await self.sendToLocalClient(chunk, over: connection)
-            }
+                expectedValidator: validator,
+                onNetworkData: { [weak self] offset, chunk in
+                    guard let self else { return }
+                    self.memoryBuffer.store(chunk, at: offset)
+                    self.recordTransferred(chunk.count)
+                },
+                onDeliverChunk: { [weak self] chunk in
+                    guard let self else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    try await self.sendToLocalClient(chunk, over: connection)
+                }
+            )
 
             do {
                 let count = try await chunkTask.execute(using: session, request: request)
@@ -858,12 +862,16 @@ final class LocalMediaProxy: @unchecked Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                let partial = taskFetched.current
+                let partial = chunkTask.currentDeliveredBytes
                 if partial > 0 {
                     fetched += partial
                     retries = 0
                 }
-                if !didTryBonjour, (error as NSError).domain == NSURLErrorDomain {
+                let nsErr = error as NSError
+                if nsErr.domain == NSURLErrorDomain, [-1001, -1004, -1005, -1009].contains(nsErr.code) {
+                    resetUpstreamSession(matching: session)
+                }
+                if !didTryBonjour, nsErr.domain == NSURLErrorDomain, !Task.isCancelled {
                     didTryBonjour = true
                     if let resolved = await PeerDiscovery().resolve(payload) {
                         updateEndpoint(resolved)
@@ -921,11 +929,13 @@ final class LocalMediaProxy: @unchecked Sendable {
     }
 
     private static func parseRange(_ header: String, totalLength: Int64) throws -> (lower: Int64, upper: Int64) {
-        guard header.hasPrefix("bytes="),
-              let dash = header.dropFirst(6).firstIndex(of: "-") else {
+        let trimmed = header.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count > 6,
+              trimmed.prefix(6).lowercased() == "bytes=",
+              let dash = trimmed.dropFirst(6).firstIndex(of: "-") else {
             throw StreamProxyError.invalidRange
         }
-        let spec = header.dropFirst(6)
+        let spec = trimmed.dropFirst(6)
         let first = spec[..<dash].trimmingCharacters(in: .whitespaces)
         let last = spec[spec.index(after: dash)...].trimmingCharacters(in: .whitespaces)
         if first.isEmpty {
@@ -984,17 +994,20 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         return false
     }
 
-    var avPlayerInstance: AVPlayer? { avPlayer }
+    @Published private(set) var avPlayerInstance: AVPlayer?
     var vlcPlayerInstance: VLCMediaPlayer? { vlcPlayer }
 
-    private let proxy: LocalMediaProxy?
+    private var proxy: LocalMediaProxy?
     private let localURL: URL?
     private let onError: @Sendable (Error) -> Void
     private let logger = Logger(subsystem: "app.nearview.ios", category: "playback")
 
     private var resolvedStreamURL: URL?
-    private var avPlayer: AVPlayer?
+    private var avPlayer: AVPlayer? {
+        didSet { avPlayerInstance = avPlayer }
+    }
     private var avTimeObserver: Any?
+    private var avStartupWatchdogTask: Task<Void, Never>?
     private var avStatusCancellables: Set<AnyCancellable> = []
     private var avAudioOptions: [AVMediaSelectionOption] = []
     private var avSubtitleOptions: [AVMediaSelectionOption] = []
@@ -1024,15 +1037,19 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         self.isRemote = true
         self.localURL = nil
         self.onError = onError
+        super.init()
         self.proxy = try LocalMediaProxy(
             pathComponents: pathComponents,
             filename: filename,
             payload: payload,
-            onFatalRemoteError: onError,
+            onFatalRemoteError: { [weak self] error in
+                Task { @MainActor [weak self] in
+                    self?.reportFatalError(error)
+                }
+            },
             onTransferRate: onTransferRate,
             onEndpointUpdated: onEndpointUpdated
         )
-        super.init()
     }
 
     init(
@@ -1051,6 +1068,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     func start() async throws {
         guard !didStop else { throw CancellationError() }
         activateAudioSession()
+        let startUptime = ProcessInfo.processInfo.systemUptime
 
         do {
             let url: URL
@@ -1063,20 +1081,27 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 throw StreamProxyError.invalidRemoteResponse
             }
             try Task.checkCancellation()
-            guard !didStop else { throw CancellationError() }
+            guard !didStop, !didReportError else { throw CancellationError() }
             resolvedStreamURL = url
 
             if VideoCatalog.prefersNativeAVPlayer(filename) {
                 status = "正在准备硬件解码…"
-                if await canPlayNativelyWithAVPlayer(url: url) {
-                    guard !didStop else { throw CancellationError() }
-                    startAVPlayer(with: url)
+                let probeStart = ProcessInfo.processInfo.systemUptime
+                if let preparedAsset = await prepareNativeAVAsset(url: url) {
+                    guard !didStop, !didReportError else { throw CancellationError() }
+                    let probeMs = Int((ProcessInfo.processInfo.systemUptime - probeStart) * 1_000)
+                    let totalMs = Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1_000)
+                    NearviewDiagnosticLog.info("playback", "Native AVPlayer ready file=\(filename) probeMs=\(probeMs) totalMs=\(totalMs)")
+                    startAVPlayer(with: preparedAsset, streamURL: url)
                     return
                 }
-                logger.info("Falling back to VLC because container has non-native tracks: \(self.filename, privacy: .public)")
+                guard !didStop, !didReportError else { return }
+                let probeMs = Int((ProcessInfo.processInfo.systemUptime - probeStart) * 1_000)
+                logger.info("Falling back to VLC after \(probeMs)ms for: \(self.filename, privacy: .public)")
+                NearviewDiagnosticLog.info("playback", "Falling back to VLC file=\(filename) probeMs=\(probeMs)")
             }
 
-            guard !didStop else { throw CancellationError() }
+            guard !didStop, !didReportError else { return }
             startVLCPlayer(with: url)
         } catch {
             if !didStop && !(error is CancellationError) {
@@ -1092,55 +1117,95 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         try? session.setActive(true)
     }
 
-    /// 精确验证视频轨与音频轨均受系统硬件解码器原生支持（避免出现“有画面无声音”）。
-    private func canPlayNativelyWithAVPlayer(url: URL) async -> Bool {
-        let asset = AVURLAsset(url: url)
-        do {
-            let (playable, tracks) = try await asset.load(.isPlayable, .tracks)
-            guard playable, !tracks.isEmpty else { return false }
-            var videoCount = 0
-            var decodableVideoCount = 0
-            var audioCount = 0
-            var decodableAudioCount = 0
+    /// 一次性完成容器头探测与音视频全轨硬件解码校验，成功直接复用同一 AVURLAsset，超时（6 秒）或含非原生轨立即回退 VLC。
+    private func prepareNativeAVAsset(url: URL) async -> AVURLAsset? {
+        let asset = AVURLAsset(
+            url: url,
+            options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]
+        )
+        return await withTaskGroup(of: AVURLAsset??.self) { group in
+            group.addTask {
+                do {
+                    let (playable, tracks) = try await asset.load(.isPlayable, .tracks)
+                    guard playable, !tracks.isEmpty else { return .some(nil) }
 
-            for track in tracks {
-                if track.mediaType == .video {
-                    videoCount += 1
-                    if (try? await track.load(.isDecodable)) == true {
-                        decodableVideoCount += 1
+                    let relevantTracks = tracks.filter { $0.mediaType == .video || $0.mediaType == .audio }
+                    guard !relevantTracks.isEmpty else { return .some(nil) }
+
+                    var videoCount = 0
+                    var decodableVideoCount = 0
+                    var audioCount = 0
+                    var decodableAudioCount = 0
+
+                    for track in relevantTracks {
+                        if track.mediaType == .video {
+                            videoCount += 1
+                            if (try? await track.load(.isDecodable)) == true {
+                                decodableVideoCount += 1
+                            }
+                        } else if track.mediaType == .audio {
+                            audioCount += 1
+                            if (try? await track.load(.isDecodable)) == true {
+                                decodableAudioCount += 1
+                            }
+                        }
                     }
-                } else if track.mediaType == .audio {
-                    audioCount += 1
-                    if (try? await track.load(.isDecodable)) == true {
-                        decodableAudioCount += 1
+
+                    guard videoCount > 0, decodableVideoCount > 0 else { return .some(nil) }
+                    if audioCount > 0 && decodableAudioCount == 0 {
+                        return .some(nil)
                     }
+                    return .some(asset)
+                } catch {
+                    return .some(nil)
                 }
             }
-            guard videoCount > 0, decodableVideoCount > 0 else { return false }
-            if audioCount > 0 && decodableAudioCount == 0 {
-                return false
+            group.addTask {
+                try? await Task.sleep(for: .seconds(6))
+                return nil
             }
-            return true
-        } catch {
-            return false
+
+            for await outcome in group {
+                if let unwrapped = outcome {
+                    group.cancelAll()
+                    return unwrapped
+                } else {
+                    // 6 秒超时触发：立即取消资产探测并平滑切换至 VLC 引擎
+                    asset.cancelLoading()
+                    group.cancelAll()
+                    return nil
+                }
+            }
+            return nil
         }
     }
 
     // MARK: - Native AVPlayer Engine
 
-    private func startAVPlayer(with url: URL) {
+    private func startAVPlayer(with asset: AVURLAsset, streamURL: URL) {
         tearDownVLC()
         engine = .nativeAVPlayer
         isBuffering = true
         status = "正在缓冲…"
 
-        let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = isRemote ? 8.0 : 2.0
+        item.preferredForwardBufferDuration = isRemote ? 6.0 : 2.0
 
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
         self.avPlayer = player
+
+        // 启动首帧守护：若 10 秒内 AVPlayerItem 仍停留在 unknown 未就绪且无远端网络故障，自动无缝回退 VLC
+        avStartupWatchdogTask?.cancel()
+        avStartupWatchdogTask = Task { @MainActor [weak self, weak item] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, !Task.isCancelled, !self.didStop, !self.didReportError,
+                  self.engine == .nativeAVPlayer,
+                  let item, item.status == .unknown, !self.isPlaying else { return }
+            NearviewDiagnosticLog.error("playback", "AVPlayerItem stayed unknown >10s, switching to VLC file=\(self.filename)")
+            self.tearDownAVPlayer()
+            self.startVLCPlayer(with: streamURL)
+        }
 
         item.publisher(for: \.status, options: [.initial, .new])
             .receive(on: DispatchQueue.main)
@@ -1148,6 +1213,8 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 guard let self, !self.didStop else { return }
                 switch status {
                 case .readyToPlay:
+                    self.avStartupWatchdogTask?.cancel()
+                    self.avStartupWatchdogTask = nil
                     self.canControl = true
                     let seconds = item.duration.seconds
                     if seconds.isFinite && seconds > 0 {
@@ -1155,11 +1222,15 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                     }
                     self.loadAVMediaSelectionTracks(from: asset, item: item)
                 case .failed:
+                    self.avStartupWatchdogTask?.cancel()
+                    self.avStartupWatchdogTask = nil
+                    guard !self.didReportError else { return }
                     self.logger.error("AVPlayerItem failed, switching seamlessly to VLC fallback")
+                    NearviewDiagnosticLog.error("playback", "AVPlayerItem failed err=\(item.error?.localizedDescription ?? "unknown"), switching to VLC")
                     let resumeSeconds = self.currentTime
                     self.tearDownAVPlayer()
-                    if let streamURL = self.resolvedStreamURL {
-                        self.startVLCPlayer(with: streamURL, initialSeekSeconds: resumeSeconds)
+                    if let fallbackURL = self.resolvedStreamURL {
+                        self.startVLCPlayer(with: fallbackURL, initialSeekSeconds: resumeSeconds)
                     }
                 default:
                     break
@@ -1252,6 +1323,8 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     }
 
     private func tearDownAVPlayer() {
+        avStartupWatchdogTask?.cancel()
+        avStartupWatchdogTask = nil
         avStatusCancellables.removeAll()
         if let observer = avTimeObserver, let player = avPlayer {
             player.removeTimeObserver(observer)

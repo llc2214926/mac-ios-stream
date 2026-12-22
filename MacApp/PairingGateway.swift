@@ -11,8 +11,10 @@ struct GatewayRequest {
     let consumedBytes: Int
 
     var basic: (String, String)? {
-        guard let value = headers["authorization"], value.hasPrefix("Basic "),
-              let data = Data(base64Encoded: String(value.dropFirst(6))),
+        guard let raw = headers["authorization"]?.trimmingCharacters(in: .whitespaces),
+              raw.count > 6,
+              raw.prefix(6).lowercased() == "basic ",
+              let data = Data(base64Encoded: String(raw.dropFirst(6)).trimmingCharacters(in: .whitespaces)),
               let text = String(data: data, encoding: .utf8),
               let colon = text.firstIndex(of: ":") else { return nil }
         return (String(text[..<colon]), String(text[text.index(after: colon)...]))
@@ -31,8 +33,10 @@ struct GatewayRequest {
             guard data.count <= 16_384 else { throw GatewayError.badRequest }
             return nil
         }
-        guard marker.upperBound <= 16_384,
-              let text = String(data: data[..<marker.lowerBound], encoding: .ascii) else {
+        let headerByteCount = data.distance(from: data.startIndex, to: marker.lowerBound)
+        let headerEndOffset = headerByteCount + 4
+        guard headerEndOffset <= 16_384,
+              let text = String(data: data[data.startIndex..<marker.lowerBound], encoding: .isoLatin1) else {
             throw GatewayError.badRequest
         }
         let lines = text.components(separatedBy: "\r\n")
@@ -52,8 +56,8 @@ struct GatewayRequest {
             let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
             guard !name.isEmpty,
-                  name.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }),
-                  value.utf8.allSatisfy({ $0 == 9 || ($0 >= 32 && $0 < 127) }) else {
+                  name.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }),
+                  value.utf8.allSatisfy({ $0 == 9 || ($0 >= 32 && $0 != 127) }) else {
                 throw GatewayError.badRequest
             }
             if let existing = headers[name] {
@@ -78,19 +82,21 @@ struct GatewayRequest {
             length = 0
         }
         guard first[0] == "POST" || length == 0 else { throw GatewayError.badRequest }
-        let expected = marker.upperBound + length
-        guard data.count >= expected else {
-            guard expected <= 20_480 else { throw GatewayError.badRequest }
+        let expectedBytes = headerEndOffset + length
+        guard data.count >= expectedBytes else {
+            guard expectedBytes <= 20_480 else { throw GatewayError.badRequest }
             return nil
         }
-        let body = Data(data[marker.upperBound..<expected])
+        let bodyStart = marker.upperBound
+        let bodyEnd = data.index(bodyStart, offsetBy: length)
+        let body = Data(data[bodyStart..<bodyEnd])
         return GatewayRequest(
             method: String(first[0]),
             target: String(first[1]),
             httpVersion: String(first[2]),
             headers: headers,
             body: body,
-            consumedBytes: expected
+            consumedBytes: expectedBytes
         )
     }
 }
@@ -132,11 +138,22 @@ final class PairingGateway: @unchecked Sendable {
         var lastActivity = Date()
         var activeFile: ManagedFileDescriptor?
         var isHandlingRequest = false
+        var isReceiving = false
+        var peerClosedRead = false
+        var requestCount = 0
         var closed = false
 
         init(_ connection: NWConnection, remoteIPv4: String?) {
             self.connection = connection
             self.remoteIPv4 = remoteIPv4
+        }
+
+        func consumePrefix(_ count: Int) {
+            if count >= buffer.count {
+                buffer = Data()
+            } else {
+                buffer = Data(buffer.dropFirst(count))
+            }
         }
 
         func closeFileIfNeeded() {
@@ -162,6 +179,7 @@ final class PairingGateway: @unchecked Sendable {
     private var stopped = false
     private var lastNotification = Date.distantPast
     private var startContinuation: CheckedContinuation<Void, Error>?
+    private var stopCompletions: [@Sendable () -> Void] = []
 
     init(
         registry: DeviceRegistry,
@@ -198,6 +216,7 @@ final class PairingGateway: @unchecked Sendable {
                         let tls = NWProtocolTLS.Options()
                         sec_protocol_options_set_local_identity(tls.securityProtocolOptions, self.identity.identity)
                         sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+                        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
 
                         let tcp = NWProtocolTCP.Options()
                         tcp.noDelay = true
@@ -228,8 +247,10 @@ final class PairingGateway: @unchecked Sendable {
                                 self.onDiagnostic("TLS listener failed [\(error.localizedDescription)]")
                                 if self.startContinuation != nil { self.finishStarting(error) }
                                 else if !self.stopped { self.onFailure(error.localizedDescription) }
+                                self.flushStopCompletions()
                             case .cancelled:
                                 self.finishStarting(CancellationError())
+                                self.flushStopCompletions()
                             default:
                                 break
                             }
@@ -254,6 +275,7 @@ final class PairingGateway: @unchecked Sendable {
                             for client in Array(self.clients.values) {
                                 let timeout: TimeInterval = client.isHandlingRequest ? 180 : 90
                                 if now.timeIntervalSince(client.lastActivity) > timeout {
+                                    self.onDiagnostic("closing idle/stalled client ip=\(client.remoteIPv4 ?? "unknown") handling=\(client.isHandlingRequest) reqs=\(client.requestCount)")
                                     self.close(client)
                                 }
                             }
@@ -275,18 +297,34 @@ final class PairingGateway: @unchecked Sendable {
         if let error { continuation.resume(throwing: error) } else { continuation.resume() }
     }
 
+    private func flushStopCompletions() {
+        guard !stopCompletions.isEmpty else { return }
+        let callbacks = stopCompletions
+        stopCompletions.removeAll()
+        for callback in callbacks {
+            callback()
+        }
+    }
+
     func stop(completion: @escaping @Sendable () -> Void = {}) {
         queue.async {
+            self.stopCompletions.append(completion)
             self.stopped = true
             self.finishStarting(CancellationError())
-            self.listener?.cancel()
-            self.listener = nil
             self.timer?.cancel()
             self.timer = nil
             for client in Array(self.clients.values) {
                 self.close(client)
             }
-            completion()
+            if let activeListener = self.listener {
+                self.listener = nil
+                activeListener.cancel()
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
+                    self?.flushStopCompletions()
+                }
+            } else {
+                self.flushStopCompletions()
+            }
         }
     }
 
@@ -364,36 +402,57 @@ final class PairingGateway: @unchecked Sendable {
         if !client.buffer.isEmpty {
             do {
                 if let request = try GatewayRequest.parse(client.buffer) {
-                    client.buffer.removeFirst(request.consumedBytes)
+                    client.consumePrefix(request.consumedBytes)
                     client.isHandlingRequest = true
+                    client.requestCount += 1
                     client.lastActivity = Date()
+                    armReceiveIfNeeded(client)
                     route(request, client: client)
                     return
                 }
             } catch {
+                onDiagnostic("request parse failed buffered=\(client.buffer.count) reqs=\(client.requestCount) [\(error.localizedDescription)]")
                 replyJSON(client, status: 400, body: Data("请求格式无效。".utf8), keepAlive: false)
                 return
             }
         }
+        if client.peerClosedRead {
+            close(client)
+            return
+        }
+        armReceiveIfNeeded(client)
+    }
+
+    private func armReceiveIfNeeded(_ client: Client) {
+        guard !stopped, !client.closed, !client.isReceiving, !client.peerClosedRead else { return }
+        client.isReceiving = true
         client.connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self, weak client] data, _, complete, error in
             guard let self, let client, !client.closed else { return }
+            client.isReceiving = false
+            if error != nil {
+                self.close(client)
+                return
+            }
             if let data, !data.isEmpty {
                 client.lastActivity = Date()
+                if client.buffer.count + data.count > 32_768 {
+                    self.onDiagnostic("client buffer overflow bytes=\(client.buffer.count + data.count) reqs=\(client.requestCount)")
+                    self.close(client)
+                    return
+                }
                 client.buffer.append(data)
             }
-            do {
-                if let request = try GatewayRequest.parse(client.buffer) {
-                    client.buffer.removeFirst(request.consumedBytes)
-                    client.isHandlingRequest = true
-                    self.route(request, client: client)
-                } else if complete || error != nil {
+            if complete {
+                client.peerClosedRead = true
+                if client.activeFile != nil || (!client.isHandlingRequest && client.buffer.isEmpty) {
                     self.close(client)
-                } else {
-                    self.readNextRequest(client)
+                    return
                 }
-            } catch {
-                self.onDiagnostic("request parse failed [\(error.localizedDescription)]")
-                self.replyJSON(client, status: 400, body: Data("请求格式无效。".utf8), keepAlive: false)
+            }
+            if !client.isHandlingRequest {
+                self.readNextRequest(client)
+            } else if !client.peerClosedRead {
+                self.armReceiveIfNeeded(client)
             }
         }
     }
@@ -403,7 +462,7 @@ final class PairingGateway: @unchecked Sendable {
         client.closeFileIfNeeded()
         client.isHandlingRequest = false
         client.lastActivity = Date()
-        if keepAlive && !stopped {
+        if keepAlive && !stopped && (!client.peerClosedRead || !client.buffer.isEmpty) {
             readNextRequest(client)
         } else {
             close(client)
@@ -539,12 +598,16 @@ final class PairingGateway: @unchecked Sendable {
             offset = 0
         }
         guard let result = videoIndex.catalogPage(path: relative, offset: offset, offsetProvided: !offsets.isEmpty) else {
+            onDiagnostic("catalog miss status=404 path=\(relative.isEmpty ? "/" : relative) offset=\(offset) connReq=#\(client.requestCount)")
             replyJSON(client, status: 404, body: Data("视频目录不存在或已移除。".utf8), head: method == "HEAD", keepAlive: keepAlive)
             return
         }
         if result.requiresPaginationUpgrade {
             replyJSON(client, status: 413, body: Data("此目录需要新版 iOS App 分段读取。".utf8), head: method == "HEAD", keepAlive: keepAlive)
             return
+        }
+        if offset == 0 {
+            onDiagnostic("catalog ok path=\(relative.isEmpty ? "/" : relative) bytes=\(result.data.count) rev=\(videoIndex.revision) connReq=#\(client.requestCount)")
         }
         replyJSON(client, body: result.data, head: method == "HEAD", keepAlive: keepAlive)
     }
@@ -555,85 +618,107 @@ final class PairingGateway: @unchecked Sendable {
         client: Client,
         keepAlive: Bool
     ) {
-        let opened: OpenedVideoFile
-        do {
-            opened = try videoIndex.openVideoFile(relativeComponents: pathParts)
-        } catch {
-            replyJSON(client, status: 404, body: Data("视频文件不存在或已被移除。".utf8), head: request.method == "HEAD", keepAlive: keepAlive)
-            return
-        }
-        let managedFile = ManagedFileDescriptor(opened.descriptor)
-        client.activeFile = managedFile
-
-        // 显式源版本校验（若请求携带 X-Nearview-Source-Version 且不匹配，返回 409）
-        if let expectedVersion = request.headers[NearviewSourceVersion.header.lowercased()],
-           expectedVersion != opened.etag {
-            replyJSON(client, status: 409, body: Data("视频源文件已更新。".utf8), head: request.method == "HEAD", keepAlive: keepAlive)
-            return
-        }
-
-        // 处理 Range 与 If-Range（符合 RFC 9110）
-        var rangeHeader = request.headers["range"]
-        if let ifRange = request.headers["if-range"], ifRange != opened.etag {
-            rangeHeader = nil
-        }
-
-        let status: Int
-        let lower: Int64
-        let upper: Int64
-        var contentRangeHeader: String?
-
-        if let rangeHeader {
-            switch Self.parseByteRange(rangeHeader, fileSize: opened.size) {
-            case .satisfiable(let start, let end):
-                status = 206
-                lower = start
-                upper = end
-                contentRangeHeader = "bytes \(start)-\(end)/\(opened.size)"
-            case .multipartOrUnsupported:
-                // 对多段 Range 回退返回完整 200 OK，保证标准播放器兼容
-                status = 200
-                lower = 0
-                upper = opened.size - 1
-            case .unsatisfiable:
-                sendStreamHeaders(
-                    client: client,
-                    status: 416,
-                    contentType: opened.contentType,
-                    contentLength: 0,
-                    etag: opened.etag,
-                    contentRange: "bytes */\(opened.size)",
-                    keepAlive: keepAlive
-                ) { [weak self, weak client] ok in
-                    guard let self, let client else { return }
-                    if ok { self.finishRequest(client, keepAlive: keepAlive) } else { self.close(client) }
-                }
+        let index = videoIndex
+        let joinedPath = pathParts.joined(separator: "/")
+        diskQueue.async { [weak self, weak client] in
+            let openResult = Result { try index.openVideoFile(relativeComponents: pathParts) }
+            guard let self else {
+                if case .success(let opened) = openResult { Darwin.close(opened.descriptor) }
                 return
             }
-        } else {
-            status = 200
-            lower = 0
-            upper = opened.size - 1
-        }
+            self.queue.async { [weak self, weak client] in
+                guard let self, let client, !self.stopped, !client.closed else {
+                    if case .success(let opened) = openResult { Darwin.close(opened.descriptor) }
+                    return
+                }
+                let opened: OpenedVideoFile
+                switch openResult {
+                case .success(let file):
+                    opened = file
+                case .failure:
+                    self.onDiagnostic("stream miss status=404 method=\(request.method) path=\(joinedPath) connReq=#\(client.requestCount)")
+                    self.replyJSON(client, status: 404, body: Data("视频文件不存在或已被移除。".utf8), head: request.method == "HEAD", keepAlive: keepAlive)
+                    return
+                }
 
-        let contentLength = upper - lower + 1
-        let isHead = request.method == "HEAD"
+                let managedFile = ManagedFileDescriptor(opened.descriptor)
+                client.activeFile = managedFile
 
-        sendStreamHeaders(
-            client: client,
-            status: status,
-            contentType: opened.contentType,
-            contentLength: contentLength,
-            etag: opened.etag,
-            contentRange: contentRangeHeader,
-            keepAlive: keepAlive
-        ) { [weak self, weak client] ok in
-            guard let self, let client, !client.closed else { return }
-            guard ok else { self.close(client); return }
-            if isHead {
-                self.finishRequest(client, keepAlive: keepAlive)
-            } else {
-                self.streamFileBody(client: client, file: managedFile, offset: lower, remaining: contentLength, keepAlive: keepAlive)
+                // 显式源版本校验（若请求携带 X-Nearview-Source-Version 且不匹配，返回 409）
+                if let expectedVersion = request.headers[NearviewSourceVersion.header.lowercased()],
+                   expectedVersion != opened.etag {
+                    self.onDiagnostic("stream version conflict status=409 path=\(joinedPath) expected=\(expectedVersion) actual=\(opened.etag)")
+                    self.replyJSON(client, status: 409, body: Data("视频源文件已更新。".utf8), head: request.method == "HEAD", keepAlive: keepAlive)
+                    return
+                }
+
+                // 处理 Range 与 If-Range（符合 RFC 9110）
+                var rangeHeader = request.headers["range"]
+                if let ifRange = request.headers["if-range"], ifRange != opened.etag {
+                    rangeHeader = nil
+                }
+
+                let status: Int
+                let lower: Int64
+                let upper: Int64
+                var contentRangeHeader: String?
+
+                if let rangeHeader {
+                    switch Self.parseByteRange(rangeHeader, fileSize: opened.size) {
+                    case .satisfiable(let start, let end):
+                        status = 206
+                        lower = start
+                        upper = end
+                        contentRangeHeader = "bytes \(start)-\(end)/\(opened.size)"
+                    case .multipartOrUnsupported:
+                        // 对多段 Range 回退返回完整 200 OK，保证标准播放器兼容
+                        status = 200
+                        lower = 0
+                        upper = opened.size - 1
+                    case .unsatisfiable:
+                        self.sendStreamHeaders(
+                            client: client,
+                            status: 416,
+                            contentType: opened.contentType,
+                            contentLength: 0,
+                            etag: opened.etag,
+                            contentRange: "bytes */\(opened.size)",
+                            keepAlive: keepAlive
+                        ) { [weak self, weak client] ok in
+                            guard let self, let client else { return }
+                            if ok { self.finishRequest(client, keepAlive: keepAlive) } else { self.close(client) }
+                        }
+                        return
+                    }
+                } else {
+                    status = 200
+                    lower = 0
+                    upper = opened.size - 1
+                }
+
+                let contentLength = upper - lower + 1
+                let isHead = request.method == "HEAD"
+                if isHead || lower == 0 {
+                    self.onDiagnostic("stream open method=\(request.method) path=\(joinedPath) range=\(rangeHeader ?? "full") status=\(status) size=\(opened.size) connReq=#\(client.requestCount)")
+                }
+
+                self.sendStreamHeaders(
+                    client: client,
+                    status: status,
+                    contentType: opened.contentType,
+                    contentLength: contentLength,
+                    etag: opened.etag,
+                    contentRange: contentRangeHeader,
+                    keepAlive: keepAlive
+                ) { [weak self, weak client] ok in
+                    guard let self, let client, !client.closed else { return }
+                    guard ok else { self.close(client); return }
+                    if isHead {
+                        self.finishRequest(client, keepAlive: keepAlive)
+                    } else {
+                        self.streamFileBody(client: client, file: managedFile, offset: lower, remaining: contentLength, keepAlive: keepAlive)
+                    }
+                }
             }
         }
     }
@@ -728,8 +813,9 @@ final class PairingGateway: @unchecked Sendable {
     }
 
     private static func parseByteRange(_ header: String, fileSize: Int64) -> RangeParseResult {
-        guard header.hasPrefix("bytes=") else { return .multipartOrUnsupported }
-        let spec = header.dropFirst(6)
+        let trimmed = header.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count > 6, trimmed.prefix(6).lowercased() == "bytes=" else { return .multipartOrUnsupported }
+        let spec = trimmed.dropFirst(6)
         if spec.contains(",") { return .multipartOrUnsupported }
         guard let dash = spec.firstIndex(of: "-") else { return .unsatisfiable }
         let startPart = spec[..<dash].trimmingCharacters(in: .whitespaces)

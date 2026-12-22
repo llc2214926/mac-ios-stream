@@ -480,7 +480,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = BuildSupport/iOS.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				MARKETING_VERSION = 0.4.0;
 				GENERATE_INFOPLIST_FILE = YES;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(inherited) $(PROJECT_DIR)/Vendor/MobileVLCKit.xcframework/ios-arm64";
@@ -501,7 +501,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = BuildSupport/iOS.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				MARKETING_VERSION = 0.4.0;
 				GENERATE_INFOPLIST_FILE = YES;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(inherited) $(PROJECT_DIR)/Vendor/MobileVLCKit.xcframework/ios-arm64";
@@ -522,7 +522,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = BuildSupport/Mac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				MARKETING_VERSION = 0.4.0;
 				ENABLE_APP_SANDBOX = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -542,7 +542,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = BuildSupport/Mac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				MARKETING_VERSION = 0.4.0;
 				ENABLE_APP_SANDBOX = YES;
 				GENERATE_INFOPLIST_FILE = YES;

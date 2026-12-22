@@ -5,10 +5,11 @@ import OSLog
 import SystemConfiguration
 
 private struct NearviewLogger: Sendable {
-    private static let fileQueue = DispatchQueue(label: "app.nearview.mac.file-logger")
+    private static let fileQueue = DispatchQueue(label: "app.nearview.mac.file-logger", qos: .utility)
     private static let systemLogger = Logger(subsystem: "app.nearview.mac", category: "nearview")
     private static let maximumTextLogBytes: UInt64 = 10 * 1_024 * 1_024
     private static let textLogRetention: TimeInterval = 30 * 24 * 60 * 60
+    private nonisolated(unsafe) static var lastPruneDate = Date.distantPast
 
     let category: String
 
@@ -31,20 +32,23 @@ private struct NearviewLogger: Sendable {
     }
 
     private static func append(level: String, category: String, message: String) {
-        fileQueue.sync {
-            if level == "ERROR" {
-                systemLogger.error("[\(category, privacy: .public)] \(message, privacy: .public)")
-            } else {
-                systemLogger.info("[\(category, privacy: .public)] \(message, privacy: .public)")
-            }
+        let now = Date()
+        if level == "ERROR" {
+            systemLogger.error("[\(category, privacy: .public)] \(message, privacy: .public)")
+        } else {
+            systemLogger.info("[\(category, privacy: .public)] \(message, privacy: .public)")
+        }
+        fileQueue.async {
             do {
                 let manager = FileManager.default
-                let now = Date()
                 let timestamp = formattedTimestamp(now)
                 let directory = logDirectoryURL
                 let file = directory.appendingPathComponent("\(timestamp.prefix(10)).txt")
                 try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                pruneOldLogs(in: directory, before: now.addingTimeInterval(-textLogRetention), keeping: file)
+                if now.timeIntervalSince(lastPruneDate) > 3_600 {
+                    lastPruneDate = now
+                    pruneOldLogs(in: directory, before: now.addingTimeInterval(-textLogRetention), keeping: file)
+                }
                 if !manager.fileExists(atPath: file.path) {
                     guard manager.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
                         throw CocoaError(.fileWriteUnknown)
@@ -263,7 +267,10 @@ final class SharingService: ObservableObject {
         }
 
         status = "正在准备 TLS 安全证书…"
-        let identity = try ServerIdentity.prepare(in: directory, addresses: lan.allPrivateAddresses)
+        let lanAddresses = lan.allPrivateAddresses
+        let identity = try await Task.detached(priority: .userInitiated) {
+            try ServerIdentity.prepare(in: directory, addresses: lanAddresses)
+        }.value
 
         let index = VideoIndex(root: rootURL) { [weak self] message in
             Task { @MainActor [weak self] in
@@ -280,7 +287,11 @@ final class SharingService: ObservableObject {
         try Task.checkCancellation()
         guard generation == launchID else { throw SharingError.stoppedDuringStart }
 
-        let port = try Self.availablePort(address: lan.address, preferred: registry.port)
+        let previousPort = registry.port
+        let port = try await Self.acquirePort(address: lan.address, preferred: previousPort)
+        if port != previousPort {
+            logger.info("Port reassigned old=\(previousPort) new=\(port) (previous port busy)")
+        }
         try registry.setPort(port)
         let gatewayLogger = logger
         let gateway = PairingGateway(
@@ -454,8 +465,22 @@ final class SharingService: ObservableObject {
         )
     }
 
-    private static func availablePort(address: String, preferred: Int? = nil) throws -> Int {
-        if let preferred, !(1...65_535).contains(preferred) { throw SharingError.noPort }
+    private static func acquirePort(address: String, preferred: Int?) async throws -> Int {
+        if let preferred, (1...65_535).contains(preferred) {
+            for attempt in 0..<8 {
+                if let exact = try? bindExactOrEphemeral(address: address, port: preferred) {
+                    return exact
+                }
+                if attempt < 7 {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+            }
+        }
+        return try bindExactOrEphemeral(address: address, port: 0)
+    }
+
+    private static func bindExactOrEphemeral(address: String, port: Int) throws -> Int {
+        guard (0...65_535).contains(port) else { throw SharingError.noPort }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw SharingError.noPort }
         defer { close(fd) }
@@ -467,17 +492,11 @@ final class SharingService: ObservableObject {
         socketAddress.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         socketAddress.sin_family = sa_family_t(AF_INET)
         socketAddress.sin_addr = in_addr(s_addr: inet_addr(address))
-        func bindPort(_ port: Int) -> CInt {
-            socketAddress.sin_port = UInt16(port).bigEndian
-            return withUnsafePointer(to: &socketAddress) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
+        socketAddress.sin_port = UInt16(port).bigEndian
+        let result = withUnsafePointer(to: &socketAddress) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
-        }
-        var result = bindPort(preferred ?? 0)
-        if result != 0, preferred != nil, errno == EADDRINUSE {
-            result = bindPort(0)
         }
         guard result == 0 else { throw SharingError.noPort }
         var actual = sockaddr_in()

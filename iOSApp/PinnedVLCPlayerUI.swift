@@ -197,6 +197,7 @@ struct CinemaPlayerView: View {
 
     var body: some View {
         GeometryReader { geo in
+            let isCompact = geo.size.width < 430
             ZStack {
                 Color.black.ignoresSafeArea()
 
@@ -238,6 +239,7 @@ struct CinemaPlayerView: View {
                         Text(playback.status)
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
                     }
                     .padding(20)
                     .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
@@ -265,20 +267,23 @@ struct CinemaPlayerView: View {
                         }
                     }
                     .padding(24)
-                    .frame(maxWidth: min(geo.size.width - 40, 420))
+                    .frame(maxWidth: min(max(geo.size.width - 40, 240), 420))
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
                     .environment(\.colorScheme, .dark)
                 }
 
                 if controlsVisible {
-                    VStack {
-                        topBar
-                        Spacer()
-                        bottomControls
+                    VStack(spacing: 0) {
+                        topBar(isCompact: isCompact)
+                        Spacer(minLength: 0)
+                        bottomControls(isCompact: isCompact)
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
                     .transition(.opacity)
                 }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
         .statusBarHidden(!controlsVisible)
         .persistentSystemOverlays(controlsVisible ? .automatic : .hidden)
@@ -287,13 +292,14 @@ struct CinemaPlayerView: View {
         .onDisappear { hideTask?.cancel() }
     }
 
-    private var topBar: some View {
-        HStack(spacing: 12) {
+    private func topBar(isCompact: Bool) -> some View {
+        let btnSize: CGFloat = isCompact ? 34 : 36
+        return HStack(spacing: isCompact ? 8 : 12) {
             Button(action: onClose) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
+                    .frame(width: btnSize, height: btnSize)
                     .background(.white.opacity(0.16), in: Circle())
             }
             .accessibilityLabel("关闭播放器")
@@ -303,6 +309,7 @@ struct CinemaPlayerView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                 HStack(spacing: 6) {
                     Text(playback.engine == .nativeAVPlayer ? "系统硬解" : "VLC 解码")
                         .font(.system(size: 10, weight: .semibold))
@@ -312,53 +319,57 @@ struct CinemaPlayerView: View {
                     if playback.isRemote {
                         Text(Self.formatRate(transferRate))
                             .font(.caption2.monospacedDigit())
+                            .lineLimit(1)
                     } else {
                         Text("本地离线")
                             .font(.caption2)
+                            .lineLimit(1)
                     }
                 }
                 .foregroundStyle(.white.opacity(0.8))
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 8)
+            HStack(spacing: isCompact ? 6 : 10) {
+                if playback.engine == .nativeAVPlayer {
+                    AirPlayPickerButton()
+                        .frame(width: btnSize, height: btnSize)
+                }
 
-            if playback.engine == .nativeAVPlayer {
-                AirPlayPickerButton()
-                    .frame(width: 34, height: 34)
-            }
+                if !playback.audioTracks.isEmpty || !playback.subtitleTracks.isEmpty {
+                    trackMenu(size: btnSize)
+                }
 
-            if !playback.audioTracks.isEmpty || !playback.subtitleTracks.isEmpty {
-                trackMenu
-            }
+                if playback.isRemote {
+                    Button(action: {
+                        onDownload()
+                        scheduleAutoHide()
+                    }) {
+                        Image(systemName: isAlreadyDownloaded ? "checkmark.circle.fill" : (isDownloadingCurrent ? "arrow.down.circle.dotted" : "arrow.down.to.line.circle"))
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(isAlreadyDownloaded ? .green : .white)
+                            .frame(width: btnSize, height: btnSize)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    .disabled(isAlreadyDownloaded || isDownloadingCurrent)
+                    .accessibilityLabel("缓存到本地")
+                }
 
-            if playback.isRemote {
-                Button(action: {
-                    onDownload()
+                Button {
+                    orientationTrigger &+= 1
                     scheduleAutoHide()
-                }) {
-                    Image(systemName: isAlreadyDownloaded ? "checkmark.circle.fill" : (isDownloadingCurrent ? "arrow.down.circle.dotted" : "arrow.down.to.line.circle"))
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(isAlreadyDownloaded ? .green : .white)
-                        .frame(width: 36, height: 36)
+                } label: {
+                    Image(systemName: "rotate.right")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: btnSize, height: btnSize)
                         .background(.white.opacity(0.16), in: Circle())
                 }
-                .disabled(isAlreadyDownloaded || isDownloadingCurrent)
-                .accessibilityLabel("缓存到本地")
+                .accessibilityLabel("切换横竖屏")
             }
-
-            Button {
-                orientationTrigger &+= 1
-                scheduleAutoHide()
-            } label: {
-                Image(systemName: "rotate.right")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(.white.opacity(0.16), in: Circle())
-            }
-            .accessibilityLabel("切换横竖屏")
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, isCompact ? 14 : 18)
         .padding(.top, 10)
         .padding(.bottom, 16)
         .background(
@@ -371,7 +382,7 @@ struct CinemaPlayerView: View {
         )
     }
 
-    private var trackMenu: some View {
+    private func trackMenu(size: CGFloat) -> some View {
         Menu {
             if !playback.audioTracks.isEmpty {
                 Section("音轨") {
@@ -405,24 +416,24 @@ struct CinemaPlayerView: View {
             }
         } label: {
             Image(systemName: "captions.bubble")
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 36, height: 36)
+                .frame(width: size, height: size)
                 .background(.white.opacity(0.16), in: Circle())
         }
         .accessibilityLabel("音轨与字幕")
     }
 
-    private var bottomControls: some View {
+    private func bottomControls(isCompact: Bool) -> some View {
         let displayedTime = isScrubbing ? scrubValue : playback.currentTime
         let maxTime = max(playback.duration, 1)
 
         return VStack(spacing: 12) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Text(Self.formatDuration(displayedTime))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
-                    .frame(minWidth: 48, alignment: .leading)
+                    .frame(minWidth: 42, alignment: .leading)
 
                 Slider(
                     value: Binding(
@@ -448,10 +459,10 @@ struct CinemaPlayerView: View {
                 Text(playback.duration > 0 ? Self.formatDuration(playback.duration) : "--:--")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
-                    .frame(minWidth: 48, alignment: .trailing)
+                    .frame(minWidth: 42, alignment: .trailing)
             }
 
-            HStack(spacing: 24) {
+            HStack(spacing: 0) {
                 Menu {
                     ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
                         Button {
@@ -473,62 +484,65 @@ struct CinemaPlayerView: View {
                         .padding(.vertical, 6)
                         .background(.white.opacity(0.16), in: Capsule())
                 }
+                .frame(width: 52, alignment: .leading)
 
-                Spacer()
+                Spacer(minLength: 6)
 
-                Button(action: { onPrevious(); scheduleAutoHide() }) {
-                    Image(systemName: "backward.end.fill")
-                        .font(.title3)
+                HStack(spacing: isCompact ? 18 : 26) {
+                    Button(action: { onPrevious(); scheduleAutoHide() }) {
+                        Image(systemName: "backward.end.fill")
+                            .font(isCompact ? .body : .title3)
+                    }
+                    .disabled(!canGoPrevious)
+                    .opacity(canGoPrevious ? 1 : 0.35)
+
+                    Button {
+                        playback.skip(by: -15)
+                        scheduleAutoHide()
+                    } label: {
+                        Image(systemName: "gobackward.15")
+                            .font(isCompact ? .title3 : .title2)
+                    }
+                    .disabled(!playback.canControl)
+
+                    Button {
+                        playback.togglePlayback()
+                        scheduleAutoHide()
+                    } label: {
+                        Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: isCompact ? 42 : 46))
+                    }
+                    .disabled(!playback.canControl)
+
+                    Button {
+                        playback.skip(by: 15)
+                        scheduleAutoHide()
+                    } label: {
+                        Image(systemName: "goforward.15")
+                            .font(isCompact ? .title3 : .title2)
+                    }
+                    .disabled(!playback.canControl)
+
+                    Button(action: { onNext(); scheduleAutoHide() }) {
+                        Image(systemName: "forward.end.fill")
+                            .font(isCompact ? .body : .title3)
+                    }
+                    .disabled(!canGoNext)
+                    .opacity(canGoNext ? 1 : 0.35)
                 }
-                .disabled(!canGoPrevious)
-                .opacity(canGoPrevious ? 1 : 0.35)
 
-                Button {
-                    playback.skip(by: -15)
-                    scheduleAutoHide()
-                } label: {
-                    Image(systemName: "gobackward.15")
-                        .font(.title2)
-                }
-                .disabled(!playback.canControl)
+                Spacer(minLength: 6)
 
-                Button {
-                    playback.togglePlayback()
-                    scheduleAutoHide()
-                } label: {
-                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 46))
-                }
-                .disabled(!playback.canControl)
-
-                Button {
-                    playback.skip(by: 15)
-                    scheduleAutoHide()
-                } label: {
-                    Image(systemName: "goforward.15")
-                        .font(.title2)
-                }
-                .disabled(!playback.canControl)
-
-                Button(action: { onNext(); scheduleAutoHide() }) {
-                    Image(systemName: "forward.end.fill")
-                        .font(.title3)
-                }
-                .disabled(!canGoNext)
-                .opacity(canGoNext ? 1 : 0.35)
-
-                Spacer()
-
-                // 对称占位保持中部传输按钮居中
-                Color.clear.frame(width: 44, height: 28)
+                // 对称占位保持中部传输按钮严格居中，且不产生多余固定间距
+                Color.clear.frame(width: 52, height: 28)
             }
             .foregroundStyle(.white)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 16)
+        .padding(.horizontal, isCompact ? 16 : 20)
+        .padding(.vertical, 14)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
         .environment(\.colorScheme, .dark)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, isCompact ? 12 : 16)
         .padding(.bottom, 12)
     }
 
