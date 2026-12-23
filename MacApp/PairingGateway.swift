@@ -177,9 +177,18 @@ final class PairingGateway: @unchecked Sendable {
     private var clients: [UUID: Client] = [:]
     private var timer: DispatchSourceTimer?
     private var stopped = false
+    private var isCancellingListener = false
     private var lastNotification = Date.distantPast
     private var startContinuation: CheckedContinuation<Void, Error>?
     private var stopCompletions: [@Sendable () -> Void] = []
+
+    deinit {
+        let pending = stopCompletions
+        stopCompletions.removeAll()
+        for callback in pending {
+            callback()
+        }
+    }
 
     init(
         registry: DeviceRegistry,
@@ -245,10 +254,12 @@ final class PairingGateway: @unchecked Sendable {
                                 self.finishStarting()
                             case .failed(let error):
                                 self.onDiagnostic("TLS listener failed [\(error.localizedDescription)]")
+                                self.listener = nil
                                 if self.startContinuation != nil { self.finishStarting(error) }
                                 else if !self.stopped { self.onFailure(error.localizedDescription) }
                                 self.flushStopCompletions()
                             case .cancelled:
+                                self.listener = nil
                                 self.finishStarting(CancellationError())
                                 self.flushStopCompletions()
                             default:
@@ -298,6 +309,7 @@ final class PairingGateway: @unchecked Sendable {
     }
 
     private func flushStopCompletions() {
+        isCancellingListener = false
         guard !stopCompletions.isEmpty else { return }
         let callbacks = stopCompletions
         stopCompletions.removeAll()
@@ -307,7 +319,7 @@ final class PairingGateway: @unchecked Sendable {
     }
 
     func stop(completion: @escaping @Sendable () -> Void = {}) {
-        queue.async {
+        queue.async { [self] in
             self.stopCompletions.append(completion)
             self.stopped = true
             self.finishStarting(CancellationError())
@@ -318,11 +330,12 @@ final class PairingGateway: @unchecked Sendable {
             }
             if let activeListener = self.listener {
                 self.listener = nil
+                self.isCancellingListener = true
                 activeListener.cancel()
-                self.queue.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
-                    self?.flushStopCompletions()
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(400)) { [self] in
+                    self.flushStopCompletions()
                 }
-            } else {
+            } else if !self.isCancellingListener {
                 self.flushStopCompletions()
             }
         }

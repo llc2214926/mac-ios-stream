@@ -115,6 +115,9 @@ final class SharingService: ObservableObject {
     @Published private(set) var keychainRecoveryNeeded = false
 
     var isRunning: Bool { gateway != nil && rootURL != nil }
+    var hasActiveResources: Bool {
+        stopInProgress || gateway != nil || videoIndex != nil || launchTask != nil || sessionDirectory != nil
+    }
 
     private var registry: DeviceRegistry?
     private let logger = NearviewLogger(category: "sharing")
@@ -127,6 +130,7 @@ final class SharingService: ObservableObject {
     private var generation = UUID()
     private var isRecoveringKeychain = false
     private var stopInProgress = false
+    private var activeStopToken: UUID?
     private var stopCompletions: [@MainActor @Sendable () -> Void] = []
 
     init() {
@@ -201,7 +205,8 @@ final class SharingService: ObservableObject {
         guard !isRecoveringKeychain else { throw SharingError.keychainRecoveryInProgress }
         await withCheckedContinuation { continuation in stop { continuation.resume() } }
         logger.info("Sharing startup requested root=\(rootURL.lastPathComponent)")
-        let launchID = generation
+        let launchID = UUID()
+        generation = launchID
         let task = Task { @MainActor in try await launch(rootURL: rootURL, launchID: launchID) }
         launchTask = task
         do {
@@ -331,17 +336,29 @@ final class SharingService: ObservableObject {
         logger.info("Sharing started root=\(rootURL.lastPathComponent) address=\(lan.address) port=\(port)")
     }
 
-    private func finishStop() {
+    private func finishStop(token: UUID, timedOut: Bool = false) {
+        guard stopInProgress, activeStopToken == token else { return }
+        if timedOut {
+            logger.error("Sharing stop cleanup timed out; releasing stop lock")
+        }
+        activeStopToken = nil
+        stopInProgress = false
         let completions = stopCompletions
         stopCompletions.removeAll()
-        stopInProgress = false
         completions.forEach { $0() }
     }
 
     func stop(completion: @escaping @MainActor @Sendable () -> Void = {}) {
+        if !hasActiveResources {
+            status = "已停止"
+            completion()
+            return
+        }
         stopCompletions.append(completion)
         guard !stopInProgress else { return }
         stopInProgress = true
+        let token = UUID()
+        activeStopToken = token
         let wasActive = gateway != nil || launchTask != nil || pairingPayload != nil
         generation = UUID()
         launchTask?.cancel()
@@ -358,10 +375,29 @@ final class SharingService: ObservableObject {
         videoIndex = nil
         gateway = nil
 
+        status = "已停止"
+        if wasActive {
+            logger.info("Sharing stopped")
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1_200)) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.finishStop(token: token, timedOut: true)
+            }
+        }
+
+        let completeOnMain: @Sendable () -> Void = { [weak self] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.finishStop(token: token)
+                }
+            }
+        }
+
         let cleanupAll: @Sendable () -> Void = {
             let removeDir: @Sendable () -> Void = {
                 if let stoppedDirectory { Self.removePrivateDirectory(stoppedDirectory) }
-                Task { @MainActor in self.finishStop() }
+                completeOnMain()
             }
             if let stoppedIndex {
                 stoppedIndex.stop(cleanup: removeDir)
@@ -373,10 +409,6 @@ final class SharingService: ObservableObject {
             stoppedGateway.stop(completion: cleanupAll)
         } else {
             cleanupAll()
-        }
-        status = "已停止"
-        if wasActive {
-            logger.info("Sharing stopped")
         }
     }
 

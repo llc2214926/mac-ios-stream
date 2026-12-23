@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 private final class NearviewAppDelegate: NSObject, NSApplicationDelegate {
     let service = SharingService()
+    private var terminationPending = false
+    private var terminationReplied = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SharingService.logInfo("Application started", category: "app")
@@ -13,8 +15,34 @@ private final class NearviewAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        service.stop { sender.reply(toApplicationShouldTerminate: true) }
+        SharingService.logInfo("Application termination requested active=\(service.hasActiveResources)", category: "app")
+        guard service.hasActiveResources else {
+            return .terminateNow
+        }
+        guard !terminationPending else {
+            return .terminateLater
+        }
+        terminationPending = true
+        terminationReplied = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1_500)) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.terminationReplied else { return }
+                SharingService.logError("Application termination watchdog triggered", category: "app")
+                self.completeTermination()
+            }
+        }
+        service.stop { [weak self] in
+            self?.completeTermination()
+        }
         return .terminateLater
+    }
+
+    private func completeTermination() {
+        guard !terminationReplied else { return }
+        terminationReplied = true
+        terminationPending = false
+        SharingService.logInfo("Application termination completed", category: "app")
+        NSApplication.shared.reply(toApplicationShouldTerminate: true)
     }
 }
 
@@ -60,7 +88,9 @@ private struct MenuBarView: View {
                 openWindow(id: "sharing")
                 DispatchQueue.main.async {
                     NSApp.activate(ignoringOtherApps: true)
-                    NSApp.windows.first { $0.title == "近映" }?.makeKeyAndOrderFront(nil)
+                    NSApp.windows.first {
+                        $0.identifier?.rawValue == "sharing" || ($0.title == "近映" && $0.canBecomeMain)
+                    }?.makeKeyAndOrderFront(nil)
                 }
             }
             if service.isRunning {
@@ -70,10 +100,13 @@ private struct MenuBarView: View {
             }
             Divider()
             Button("打开日志目录") {
+                try? FileManager.default.createDirectory(at: SharingService.logDirectoryURL, withIntermediateDirectories: true)
                 _ = NSWorkspace.shared.open(SharingService.logDirectoryURL)
             }
             Button("退出近映", role: .destructive) {
-                NSApp.terminate(nil)
+                DispatchQueue.main.async {
+                    NSApp.terminate(nil)
+                }
             }
         }
         .padding(14)
