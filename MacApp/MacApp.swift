@@ -79,10 +79,30 @@ private struct MenuBarView: View {
                     .font(.headline)
                     .lineLimit(2)
             }
+            if service.isRunning, let remaining = service.autoStopRemainingSeconds {
+                Label("剩余 \(SharingService.formatCountdown(remaining)) 后自动停止", systemImage: "timer")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             if let device = service.pairedDevice {
                 Text("已绑定：\(device.name)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            Menu {
+                ForEach(AutoStopOption.allCases) { option in
+                    Button {
+                        service.setAutoStopOption(option)
+                    } label: {
+                        if service.autoStopOption == option {
+                            Label(option.title, systemImage: "checkmark")
+                        } else {
+                            Text(option.title)
+                        }
+                    }
+                }
+            } label: {
+                Label("定时停止：\(service.autoStopOption.title)", systemImage: "timer")
             }
             Button("打开主窗口") {
                 openWindow(id: "sharing")
@@ -110,7 +130,7 @@ private struct MenuBarView: View {
             }
         }
         .padding(14)
-        .frame(width: 240)
+        .frame(width: 248)
     }
 }
 
@@ -147,6 +167,11 @@ private struct ShareWindow: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .task { restoreFolder() }
+        .onChange(of: service.isRunning) { _, running in
+            if !running {
+                releaseFolderScopeIfStopped()
+            }
+        }
         .onDisappear(perform: releaseFolderScopeIfStopped)
     }
 
@@ -202,31 +227,60 @@ private struct ShareWindow: View {
     }
 
     private var statusCard: some View {
-        HStack(spacing: 12) {
-            Circle()
-                .fill(service.isRunning ? Color.green : Color.gray.opacity(0.45))
-                .frame(width: 10, height: 10)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(service.status)
-                    .font(.body.weight(.medium))
-                if let addr = service.activeAddress {
-                    Text("局域网地址：\(addr)（HTTPS 加密直连）")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Circle()
+                    .fill(service.isRunning ? Color.green : Color.gray.opacity(0.45))
+                    .frame(width: 10, height: 10)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(service.status)
+                        .font(.body.weight(.medium))
+                    if let addr = service.activeAddress {
+                        Text("局域网地址：\(addr)（HTTPS 加密直连）")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("请确保 Mac 与 iPhone 连接同一个路由器的 Wi-Fi。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if service.isRunning, let remaining = service.autoStopRemainingSeconds {
+                        Label("定时停止倒计时：\(SharingService.formatCountdown(remaining)) 后完全停止共享", systemImage: "timer")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Color(red: 0.20, green: 0.48, blue: 0.36))
+                    }
+                }
+                Spacer()
+                if !service.isRunning {
+                    Button(isStarting ? "正在启动…" : "开启共享", action: startSharing)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(selectedRoot == nil || isStarting)
                 } else {
-                    Text("请确保 Mac 与 iPhone 连接同一个路由器的 Wi-Fi。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Button("停止共享", role: .destructive, action: stopSharing)
+                        .buttonStyle(.bordered)
                 }
             }
-            Spacer()
-            if !service.isRunning {
-                Button(isStarting ? "正在启动…" : "开启共享", action: startSharing)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(selectedRoot == nil || isStarting)
-            } else {
-                Button("停止共享", role: .destructive, action: stopSharing)
-                    .buttonStyle(.bordered)
+
+            Divider()
+
+            HStack(spacing: 12) {
+                Label("定时停止", systemImage: "timer")
+                    .font(.subheadline.weight(.medium))
+                Spacer()
+                Picker(
+                    "定时停止",
+                    selection: Binding(
+                        get: { service.autoStopOption },
+                        set: { service.setAutoStopOption($0) }
+                    )
+                ) {
+                    ForEach(AutoStopOption.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 280)
             }
         }
         .padding(18)

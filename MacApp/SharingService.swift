@@ -104,6 +104,32 @@ struct LANEndpoint: Sendable {
     let allPrivateAddresses: [String]
 }
 
+enum AutoStopOption: Int, CaseIterable, Identifiable, Sendable {
+    case unlimited = 0
+    case oneHour = 3_600
+    case twoHours = 7_200
+    case threeHours = 10_800
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .unlimited:
+            "不限时"
+        case .oneHour:
+            "1 小时"
+        case .twoHours:
+            "2 小时"
+        case .threeHours:
+            "3 小时"
+        }
+    }
+
+    var durationInterval: TimeInterval? {
+        rawValue > 0 ? TimeInterval(rawValue) : nil
+    }
+}
+
 @MainActor
 final class SharingService: ObservableObject {
     @Published private(set) var status = "已停止"
@@ -113,6 +139,8 @@ final class SharingService: ObservableObject {
     @Published private(set) var pairedDevice: PairedDeviceInfo?
     @Published private(set) var invitationActive = true
     @Published private(set) var keychainRecoveryNeeded = false
+    @Published private(set) var autoStopOption: AutoStopOption = .unlimited
+    @Published private(set) var autoStopRemainingSeconds: Int?
 
     var isRunning: Bool { gateway != nil && rootURL != nil }
     var hasActiveResources: Bool {
@@ -132,6 +160,9 @@ final class SharingService: ObservableObject {
     private var stopInProgress = false
     private var activeStopToken: UUID?
     private var stopCompletions: [@MainActor @Sendable () -> Void] = []
+    private var autoStopDeadline: Date?
+    private var autoStopTimer: Timer?
+    private var sharingActivityToken: NSObjectProtocol?
 
     init() {
         do {
@@ -331,9 +362,85 @@ final class SharingService: ObservableObject {
         endpoint = (lan.address, identity.publicKeySHA256)
         activeAddress = "\(lan.address):\(port)"
         self.rootURL = rootURL
+        beginSharingActivityAssertion()
         refreshState()
         status = "正在共享：\(rootURL.lastPathComponent)"
-        logger.info("Sharing started root=\(rootURL.lastPathComponent) address=\(lan.address) port=\(port)")
+        scheduleAutoStopIfNeeded()
+        logger.info("Sharing started root=\(rootURL.lastPathComponent) address=\(lan.address) port=\(port) autoStop=\(autoStopOption.rawValue)s")
+    }
+
+    func setAutoStopOption(_ option: AutoStopOption) {
+        autoStopOption = option
+        if isRunning {
+            scheduleAutoStopIfNeeded()
+            logger.info("Auto-stop updated while running option=\(option.rawValue)s")
+        } else {
+            cancelAutoStopTimer()
+        }
+    }
+
+    private func scheduleAutoStopIfNeeded() {
+        cancelAutoStopTimer()
+        guard isRunning, let interval = autoStopOption.durationInterval else { return }
+        let deadline = Date().addingTimeInterval(interval)
+        autoStopDeadline = deadline
+        autoStopRemainingSeconds = max(1, Int(ceil(interval)))
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.tickAutoStopTimer()
+            }
+        }
+        timer.tolerance = 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        autoStopTimer = timer
+    }
+
+    private func tickAutoStopTimer() {
+        guard isRunning, let deadline = autoStopDeadline else {
+            cancelAutoStopTimer()
+            return
+        }
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining <= 0 {
+            let selectedTitle = autoStopOption.title
+            logger.info("Auto-stop timer expired (\(selectedTitle)), stopping sharing service completely")
+            stop(finalStatus: "已按定时自动停止（\(selectedTitle)）")
+        } else {
+            autoStopRemainingSeconds = max(1, Int(ceil(remaining)))
+        }
+    }
+
+    private func cancelAutoStopTimer() {
+        autoStopTimer?.invalidate()
+        autoStopTimer = nil
+        autoStopDeadline = nil
+        autoStopRemainingSeconds = nil
+    }
+
+    private func beginSharingActivityAssertion() {
+        endSharingActivityAssertion()
+        sharingActivityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled],
+            reason: "近映正在向局域网 iPhone 共享视频流"
+        )
+    }
+
+    private func endSharingActivityAssertion() {
+        if let token = sharingActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            sharingActivityToken = nil
+        }
+    }
+
+    static func formatCountdown(_ totalSeconds: Int) -> String {
+        let clamped = max(0, totalSeconds)
+        let h = clamped / 3_600
+        let m = (clamped % 3_600) / 60
+        let s = clamped % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
     }
 
     private func finishStop(token: UUID, timedOut: Bool = false) {
@@ -348,14 +455,21 @@ final class SharingService: ObservableObject {
         completions.forEach { $0() }
     }
 
-    func stop(completion: @escaping @MainActor @Sendable () -> Void = {}) {
+    func stop(finalStatus: String = "已停止", completion: @escaping @MainActor @Sendable () -> Void = {}) {
+        cancelAutoStopTimer()
+        endSharingActivityAssertion()
         if !hasActiveResources {
-            status = "已停止"
+            status = finalStatus
             completion()
             return
         }
         stopCompletions.append(completion)
-        guard !stopInProgress else { return }
+        if stopInProgress {
+            if finalStatus != "已停止" {
+                status = finalStatus
+            }
+            return
+        }
         stopInProgress = true
         let token = UUID()
         activeStopToken = token
@@ -375,9 +489,9 @@ final class SharingService: ObservableObject {
         videoIndex = nil
         gateway = nil
 
-        status = "已停止"
+        status = finalStatus
         if wasActive {
-            logger.info("Sharing stopped")
+            logger.info("Sharing stopped status=\(finalStatus)")
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1_200)) { [weak self] in

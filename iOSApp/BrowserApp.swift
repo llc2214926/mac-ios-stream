@@ -766,9 +766,7 @@ private final class BrowserModel: ObservableObject {
 
     func handleSceneBackground() {
         // 切后台时仅暂停画面渲染（避免 iOS GPU 后台限制强杀进程），保留当前播放进度供回到前台继续观看
-        if let playback = activePlayback, playback.isPlaying {
-            playback.togglePlayback()
-        }
+        activePlayback?.pauseForBackground()
     }
 
     func handleSceneForeground() {
