@@ -71,6 +71,10 @@ private struct NearviewLogger: Sendable {
         }
     }
 
+    static func flush() {
+        fileQueue.sync {}
+    }
+
     private static func pruneOldLogs(in directory: URL, before cutoff: Date, keeping current: URL) {
         let manager = FileManager.default
         guard let files = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
@@ -689,5 +693,9 @@ extension SharingService {
 
     static func logError(_ message: String, category: String) {
         NearviewLogger(category: category).error(message)
+    }
+
+    static func flushLogs() {
+        NearviewLogger.flush()
     }
 }

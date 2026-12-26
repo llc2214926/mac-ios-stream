@@ -5,18 +5,144 @@ import SwiftUI
 @MainActor
 private final class NearviewAppDelegate: NSObject, NSApplicationDelegate {
     let service = SharingService()
+    var openMainWindowHandler: (@MainActor () -> Void)?
+    private weak var mainWindow: NSWindow?
+    private var windowObservers: [NSObjectProtocol] = []
     private var terminationPending = false
     private var terminationReplied = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SharingService.logInfo("Application started", category: "app")
+        syncDockIconVisibility()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
+    func registerMainWindow(_ window: NSWindow) {
+        if mainWindow !== window {
+            for observer in windowObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            windowObservers.removeAll()
+            mainWindow = window
+            window.identifier = NSUserInterfaceItemIdentifier("sharing")
+
+            let notifications: [Notification.Name] = [
+                NSWindow.willCloseNotification,
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.didMiniaturizeNotification
+            ]
+            for name in notifications {
+                let obs = NotificationCenter.default.addObserver(
+                    forName: name,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        // 等窗口可见状态更新完毕后，同步切换 Dock 图标显示与隐藏
+                        DispatchQueue.main.async { [weak self] in
+                            self?.syncDockIconVisibility()
+                        }
+                    }
+                }
+                windowObservers.append(obs)
+            }
+        }
+        syncDockIconVisibility()
+    }
+
+    func showMainWindow(requestOpenIfNeeded: Bool = true) {
+        if NSApp.activationPolicy() != .regular {
+            _ = NSApp.setActivationPolicy(.regular)
+        }
+        if let window = mainWindow {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            syncDockIconVisibility()
+            return
+        }
+        if requestOpenIfNeeded {
+            openMainWindowHandler?()
+        }
+        DispatchQueue.main.async { [weak self] in
+            NSApp.activate(ignoringOtherApps: true)
+            if let found = NSApp.windows.first(where: {
+                $0.identifier?.rawValue == "sharing" || ($0.title == "近映" && $0.canBecomeMain)
+            }) {
+                self?.registerMainWindow(found)
+                if found.isMiniaturized {
+                    found.deminiaturize(nil)
+                }
+                found.makeKeyAndOrderFront(nil)
+            }
+            self?.syncDockIconVisibility()
+        }
+    }
+
+    func syncDockIconVisibility() {
+        guard !terminationPending else { return }
+        let isMainVisible: Bool
+        if let window = mainWindow {
+            isMainVisible = window.isVisible || window.isMiniaturized
+        } else {
+            isMainVisible = NSApp.windows.contains {
+                ($0.identifier?.rawValue == "sharing" || ($0.title == "近映" && $0.canBecomeMain))
+                    && ($0.isVisible || $0.isMiniaturized)
+            }
+        }
+        let targetPolicy: NSApplication.ActivationPolicy = isMainVisible ? .regular : .accessory
+        if NSApp.activationPolicy() != targetPolicy {
+            _ = NSApp.setActivationPolicy(targetPolicy)
+            if targetPolicy == .regular {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    func requestQuit() {
+        guard !terminationPending else { return }
+        terminationPending = true
+        terminationReplied = false
+        SharingService.logInfo("Explicit quit requested active=\(service.hasActiveResources)", category: "app")
+
+        // 先收起窗口并切回 accessory，确保界面第一时间响应消失，不出现“点了没反应”
+        for window in NSApp.windows {
+            window.orderOut(nil)
+        }
+
+        if !service.hasActiveResources {
+            SharingService.logInfo("Application exiting immediately (idle)", category: "app")
+            SharingService.flushLogs()
+            Darwin.exit(0)
+        }
+
+        // 兜底硬退出守护：即使网络套接字或外置磁盘句柄释放阻塞，最多等待 800ms 也保证进程必定退出
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(800)) {
+            SharingService.logError("Explicit quit hard watchdog triggered; forcing exit(0)", category: "app")
+            SharingService.flushLogs()
+            Darwin.exit(0)
+        }
+
+        service.stop {
+            SharingService.logInfo("Application exiting cleanly after stop", category: "app")
+            SharingService.flushLogs()
+            Darwin.exit(0)
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         SharingService.logInfo("Application termination requested active=\(service.hasActiveResources)", category: "app")
         guard service.hasActiveResources else {
+            SharingService.flushLogs()
             return .terminateNow
         }
         guard !terminationPending else {
@@ -24,7 +150,14 @@ private final class NearviewAppDelegate: NSObject, NSApplicationDelegate {
         }
         terminationPending = true
         terminationReplied = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1_500)) { [weak self] in
+
+        // 全局队列双重看门狗：防止 NSApp 退出模态循环阻塞主队列或取消进程退出
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(900)) {
+            SharingService.logError("Application termination hard watchdog triggered; forcing exit(0)", category: "app")
+            SharingService.flushLogs()
+            Darwin.exit(0)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(700)) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, !self.terminationReplied else { return }
                 SharingService.logError("Application termination watchdog triggered", category: "app")
@@ -40,9 +173,41 @@ private final class NearviewAppDelegate: NSObject, NSApplicationDelegate {
     private func completeTermination() {
         guard !terminationReplied else { return }
         terminationReplied = true
-        terminationPending = false
         SharingService.logInfo("Application termination completed", category: "app")
+        SharingService.flushLogs()
         NSApplication.shared.reply(toApplicationShouldTerminate: true)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(200)) {
+            Darwin.exit(0)
+        }
+    }
+}
+
+@MainActor
+private struct MainWindowAccessor: NSViewRepresentable {
+    let onResolve: @MainActor (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> TrackingView {
+        let view = TrackingView()
+        view.onWindowChanged = onResolve
+        return view
+    }
+
+    func updateNSView(_ nsView: TrackingView, context: Context) {
+        nsView.onWindowChanged = onResolve
+        if let window = nsView.window {
+            onResolve(window)
+        }
+    }
+
+    final class TrackingView: NSView {
+        var onWindowChanged: (@MainActor (NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                onWindowChanged?(window)
+            }
+        }
     }
 }
 
@@ -52,13 +217,13 @@ struct NearviewMacApp: App {
 
     var body: some Scene {
         Window("近映", id: "sharing") {
-            ShareWindow(service: appDelegate.service)
+            ShareWindow(service: appDelegate.service, appDelegate: appDelegate)
                 .frame(minWidth: 560, minHeight: 560)
         }
         .defaultSize(width: 600, height: 700)
 
         MenuBarExtra("近映", systemImage: "play.rectangle.on.rectangle.fill") {
-            MenuBarView(service: appDelegate.service)
+            MenuBarView(service: appDelegate.service, appDelegate: appDelegate)
         }
         .menuBarExtraStyle(.window)
     }
@@ -68,6 +233,7 @@ struct NearviewMacApp: App {
 private struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var service: SharingService
+    let appDelegate: NearviewAppDelegate
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -105,13 +271,11 @@ private struct MenuBarView: View {
                 Label("定时停止：\(service.autoStopOption.title)", systemImage: "timer")
             }
             Button("打开主窗口") {
-                openWindow(id: "sharing")
-                DispatchQueue.main.async {
-                    NSApp.activate(ignoringOtherApps: true)
-                    NSApp.windows.first {
-                        $0.identifier?.rawValue == "sharing" || ($0.title == "近映" && $0.canBecomeMain)
-                    }?.makeKeyAndOrderFront(nil)
+                appDelegate.openMainWindowHandler = { [openWindow] in
+                    openWindow(id: "sharing")
                 }
+                openWindow(id: "sharing")
+                appDelegate.showMainWindow(requestOpenIfNeeded: false)
             }
             if service.isRunning {
                 Button("停止共享", role: .destructive) {
@@ -124,19 +288,24 @@ private struct MenuBarView: View {
                 _ = NSWorkspace.shared.open(SharingService.logDirectoryURL)
             }
             Button("退出近映", role: .destructive) {
-                DispatchQueue.main.async {
-                    NSApp.terminate(nil)
-                }
+                appDelegate.requestQuit()
             }
         }
         .padding(14)
         .frame(width: 248)
+        .onAppear {
+            appDelegate.openMainWindowHandler = { [openWindow] in
+                openWindow(id: "sharing")
+            }
+        }
     }
 }
 
 @MainActor
 private struct ShareWindow: View {
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var service: SharingService
+    let appDelegate: NearviewAppDelegate
     @State private var selectedRoot: URL?
     @State private var hasSecurityScope = false
     @State private var errorMessage: String?
@@ -165,14 +334,30 @@ private struct ShareWindow: View {
             }
             .padding(26)
         }
+        .background(
+            MainWindowAccessor { window in
+                appDelegate.registerMainWindow(window)
+            }
+        )
         .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear {
+            appDelegate.openMainWindowHandler = { [openWindow] in
+                openWindow(id: "sharing")
+            }
+            appDelegate.syncDockIconVisibility()
+        }
         .task { restoreFolder() }
         .onChange(of: service.isRunning) { _, running in
             if !running {
                 releaseFolderScopeIfStopped()
             }
         }
-        .onDisappear(perform: releaseFolderScopeIfStopped)
+        .onDisappear {
+            releaseFolderScopeIfStopped()
+            DispatchQueue.main.async {
+                appDelegate.syncDockIconVisibility()
+            }
+        }
     }
 
     private var header: some View {
