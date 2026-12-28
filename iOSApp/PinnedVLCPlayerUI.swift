@@ -283,7 +283,6 @@ struct CinemaPlayerView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
-            .clipped()
         }
         .statusBarHidden(!controlsVisible)
         .persistentSystemOverlays(controlsVisible ? .automatic : .hidden)
