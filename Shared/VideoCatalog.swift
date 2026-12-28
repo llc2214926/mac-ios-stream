@@ -56,6 +56,10 @@ struct VideoCatalog: Codable, Sendable {
         "3gp", "3g2", "ogv", "rm", "rmvb", "divx", "mxf", "hevc", "h264", "h265"
     ]
 
+    static let subtitleExtensions: Set<String> = [
+        "srt", "ass", "ssa", "vtt", "sub", "idx", "smi", "sami", "ttml", "dfxp", "scc", "stl", "sup", "mks"
+    ]
+
     /// iOS AVFoundation 原生硬解容器集合；其余容器（MKV/AVI/FLV/TS/RMVB 等）直接走 VLC，免除探测耗时。
     static let nativeAVFoundationExtensions: Set<String> = [
         "mp4", "m4v", "mov", "3gp", "3g2"
@@ -74,6 +78,69 @@ struct VideoCatalog: Codable, Sendable {
     static func isVideo(_ name: String) -> Bool {
         validEntryName(name) && !name.hasPrefix("._") &&
             videoExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    static func isSubtitle(_ name: String) -> Bool {
+        validName(name) && subtitleExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    static func subtitleVariantSuffix(videoName: String, subtitleName: String) -> String? {
+        guard isVideo(videoName), isSubtitle(subtitleName) else { return nil }
+        let videoStem = (videoName as NSString).deletingPathExtension
+        let subtitleStem = (subtitleName as NSString).deletingPathExtension
+        guard let prefix = subtitleStem.range(of: videoStem, options: [.anchored, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX")) else {
+            return nil
+        }
+        let suffix = String(subtitleStem[prefix.upperBound...])
+        guard suffix.isEmpty || Set(" ._-([{ ").contains(suffix.first!) else { return nil }
+        return suffix
+    }
+
+    static func renamedSubtitleName(_ subtitleName: String, matching videoName: String, as renamedVideoName: String) -> String? {
+        guard let suffix = subtitleVariantSuffix(videoName: videoName, subtitleName: subtitleName), isVideo(renamedVideoName) else {
+            return nil
+        }
+        let newName = "\((renamedVideoName as NSString).deletingPathExtension)\(suffix).\(subtitleExtension(subtitleName))"
+        return isSubtitle(newName) ? newName : nil
+    }
+
+    /// Match a sidecar only when its stem is exact or adds a conventional language/variant suffix.
+    static func matchingSubtitleNames(videoName: String, subtitleNames: [String]) -> [String] {
+        guard isVideo(videoName) else { return [] }
+        let videoStem = normalizedSubtitleStem(videoName)
+        let matches = subtitleNames.filter { subtitleVariantSuffix(videoName: videoName, subtitleName: $0) != nil }
+
+        let subStems = Set(matches.filter { subtitleExtension($0) == "sub" }.map(normalizedSubtitleStem))
+        let idxStems = Set(matches.filter { subtitleExtension($0) == "idx" }.map(normalizedSubtitleStem))
+        let usable = matches.filter { name in
+            let ext = subtitleExtension(name)
+            let stem = normalizedSubtitleStem(name)
+            if ext == "idx" { return subStems.contains(stem) }
+            return ext != "sub" || !idxStems.contains(stem)
+        }
+        return usable.sorted { lhs, rhs in
+            let lhsExact = normalizedSubtitleStem(lhs) == videoStem
+            let rhsExact = normalizedSubtitleStem(rhs) == videoStem
+            if lhsExact != rhsExact { return lhsExact }
+            return lhs.localizedStandardCompare(rhs) == .orderedAscending
+        }
+    }
+
+    static func subtitleCompanionName(for name: String, among names: [String]) -> String? {
+        guard subtitleExtension(name) == "idx" else { return nil }
+        let stem = normalizedSubtitleStem(name)
+        return names.first {
+            isSubtitle($0) && subtitleExtension($0) == "sub" && normalizedSubtitleStem($0) == stem
+        }
+    }
+
+    private static func subtitleExtension(_ name: String) -> String {
+        (name as NSString).pathExtension.lowercased()
+    }
+
+    private static func normalizedSubtitleStem(_ name: String) -> String {
+        ((name as NSString).deletingPathExtension)
+            .folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
     }
 
     static func prefersNativeAVPlayer(_ name: String) -> Bool {
@@ -151,5 +218,55 @@ struct VideoCatalog: Codable, Sendable {
             throw CocoaError(.coderReadCorrupt)
         }
         return catalog
+    }
+}
+
+struct SubtitleCatalog: Codable, Sendable {
+    struct Entry: Codable, Hashable, Sendable {
+        let name: String
+        let companionName: String?
+    }
+
+    let entries: [Entry]
+    static let maximumEntries = 64
+    static let maximumCandidateNames = 256
+    static let maximumEncodedBytes = 64 * 1_024
+    static let maximumFileBytes: Int64 = 256 * 1_024 * 1_024
+
+    /// Match only exact video stems or explicit language/variant suffixes.
+    static func matching(videoName: String, siblingNames: [String]) -> SubtitleCatalog {
+        let names = VideoCatalog.matchingSubtitleNames(videoName: videoName, subtitleNames: siblingNames)
+        var entries = names.prefix(maximumEntries).map { name in
+            Entry(name: name, companionName: VideoCatalog.subtitleCompanionName(for: name, among: siblingNames))
+        }
+        while !entries.isEmpty {
+            guard let data = try? JSONEncoder().encode(SubtitleCatalog(entries: entries)) else { return SubtitleCatalog(entries: []) }
+            if data.count <= maximumEncodedBytes { break }
+            entries.removeLast()
+        }
+        return SubtitleCatalog(entries: entries)
+    }
+
+    static func decode(_ data: Data, videoName: String) throws -> SubtitleCatalog {
+        guard data.count <= maximumEncodedBytes else { throw CocoaError(.coderReadCorrupt) }
+        let catalog = try JSONDecoder().decode(Self.self, from: data)
+        guard catalog.entries.count <= maximumEntries,
+              Set(catalog.entries.map(\.name)).count == catalog.entries.count,
+              Set(catalog.fileNames).count == catalog.fileNames.count,
+              catalog.entries.allSatisfy({ entry in
+                  guard VideoCatalog.isSubtitle(entry.name) else { return false }
+                  if let companion = entry.companionName {
+                      return VideoCatalog.subtitleCompanionName(for: entry.name, among: [entry.name, companion]) == companion
+                  }
+                  return (entry.name as NSString).pathExtension.lowercased() != "idx"
+              }),
+              catalog.entries.allSatisfy({ VideoCatalog.matchingSubtitleNames(videoName: videoName, subtitleNames: [$0.name] + ($0.companionName.map { [$0] } ?? [])).contains($0.name) }) else {
+            throw CocoaError(.coderReadCorrupt)
+        }
+        return catalog
+    }
+
+    var fileNames: [String] {
+        entries.flatMap { [$0.name] + ($0.companionName.map { [$0] } ?? []) }
     }
 }

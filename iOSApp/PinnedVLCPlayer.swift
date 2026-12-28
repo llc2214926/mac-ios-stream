@@ -427,6 +427,58 @@ final class LocalMediaProxy: @unchecked Sendable {
         }
     }
 
+    func fetchSubtitleCatalog(videoName: String) async throws -> SubtitleCatalog {
+        let (payload, session) = stateLock.withLock { (currentPayload, upstreamSession) }
+        guard let url = payload.url(
+            pathComponents: ["__nearview_subtitles"],
+            query: [URLQueryItem(name: "path", value: pathComponents.joined(separator: "/"))]
+        ) else {
+            throw StreamProxyError.invalidRemoteResponse
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(payload.basicAuthorizationHeader, forHTTPHeaderField: "Authorization")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw StreamProxyError.invalidRemoteResponse
+        }
+        guard http.statusCode == 200,
+              data.count <= SubtitleCatalog.maximumEncodedBytes else { throw StreamProxyError.invalidRemoteResponse }
+        return try SubtitleCatalog.decode(data, videoName: videoName)
+    }
+
+    func downloadSubtitle(named name: String, to destination: URL) async throws {
+        guard VideoCatalog.isSubtitle(name) else { throw StreamProxyError.invalidRemoteResponse }
+        let (payload, session) = stateLock.withLock { (currentPayload, upstreamSession) }
+        let subtitlePath = Array(pathComponents.dropLast()) + [name]
+        guard let url = payload.url(
+            pathComponents: ["__nearview_subtitle"],
+            query: [URLQueryItem(name: "path", value: subtitlePath.joined(separator: "/"))]
+        ) else {
+            throw StreamProxyError.invalidRemoteResponse
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(payload.basicAuthorizationHeader, forHTTPHeaderField: "Authorization")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let (temporaryURL, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        guard let http = response as? HTTPURLResponse else {
+            throw StreamProxyError.invalidRemoteResponse
+        }
+        guard http.statusCode == 200 else { throw StreamProxyError.remoteStatus(http.statusCode) }
+        let attributes = try FileManager.default.attributesOfItem(atPath: temporaryURL.path)
+        guard let size = (attributes[.size] as? NSNumber)?.int64Value,
+              size > 0, size <= SubtitleCatalog.maximumFileBytes else {
+            throw StreamProxyError.invalidRemoteResponse
+        }
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            throw StreamProxyError.invalidRemoteResponse
+        }
+        try FileManager.default.moveItem(at: temporaryURL, to: destination)
+    }
+
     func stop() {
         memoryBuffer.clear()
         let oldSession: URLSession = stateLock.withLock {
@@ -960,6 +1012,11 @@ struct MediaTrackChoice: Identifiable, Equatable, Sendable {
     let title: String
 }
 
+private struct ExternalSubtitleChoice: Sendable {
+    let id: Int
+    let entry: SubtitleCatalog.Entry
+}
+
 enum PlaybackEngineKind: Equatable, Sendable {
     case nativeAVPlayer
     case vlc
@@ -999,6 +1056,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
     private var proxy: LocalMediaProxy?
     private let localURL: URL?
+    private let localSubtitleNames: [String]
     private let onError: @Sendable (Error) -> Void
     private let logger = Logger(subsystem: "app.nearview.ios", category: "playback")
 
@@ -1027,6 +1085,13 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     private var lastVLCTimeMS: Int32 = -1
     private var lastVLCTimeAdvanceUptime: TimeInterval = 0
     private var vlcHasRenderedPlayback = false
+    private var externalSubtitles: [ExternalSubtitleChoice] = []
+    private var externalSubtitleFiles: [Int: URL] = [:]
+    private var externalSubtitleTrackIDs: [Int: Int] = [:]
+    private var activeExternalSubtitleID: Int?
+    private var initialExternalSubtitleID: Int?
+    private var subtitleLoadTask: Task<Void, Never>?
+    private var subtitleDirectory: URL?
 
     private var didStop = false
     private var didReportError = false
@@ -1042,6 +1107,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         self.filename = filename
         self.isRemote = true
         self.localURL = nil
+        self.localSubtitleNames = []
         self.onError = onError
         super.init()
         self.proxy = try LocalMediaProxy(
@@ -1061,11 +1127,13 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     init(
         localURL: URL,
         filename: String,
+        localSubtitleNames: [String] = [],
         onError: @escaping @Sendable (Error) -> Void
     ) {
         self.filename = filename
         self.isRemote = false
         self.localURL = localURL
+        self.localSubtitleNames = localSubtitleNames
         self.proxy = nil
         self.onError = onError
         super.init()
@@ -1089,8 +1157,9 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             try Task.checkCancellation()
             guard !didStop, !didReportError else { throw CancellationError() }
             resolvedStreamURL = url
+            try await discoverExternalSubtitles()
 
-            if VideoCatalog.prefersNativeAVPlayer(filename) {
+            if VideoCatalog.prefersNativeAVPlayer(filename) && externalSubtitles.isEmpty {
                 status = "正在准备硬件解码…"
                 let probeStart = ProcessInfo.processInfo.systemUptime
                 if let preparedAsset = await prepareNativeAVAsset(url: url) {
@@ -1114,6 +1183,39 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 stop()
             }
             throw error
+        }
+    }
+
+    private func discoverExternalSubtitles() async throws {
+        let catalog: SubtitleCatalog
+        if let proxy {
+            do {
+                catalog = try await proxy.fetchSubtitleCatalog(videoName: filename)
+            } catch {
+                if Self.requiresReauthorization(error) { throw error }
+                logger.info("External subtitle lookup skipped: \(error.localizedDescription, privacy: .public)")
+                externalSubtitles = []
+                return
+            }
+        } else if localURL != nil {
+            catalog = SubtitleCatalog.matching(videoName: filename, siblingNames: localSubtitleNames)
+        } else {
+            catalog = SubtitleCatalog(entries: [])
+        }
+
+        let siblingNames = catalog.entries.flatMap { entry in
+            [entry.name] + (entry.companionName.map { [$0] } ?? [])
+        }
+        let matches = Set(VideoCatalog.matchingSubtitleNames(videoName: filename, subtitleNames: siblingNames))
+        externalSubtitles = catalog.entries.enumerated().compactMap { index, entry in
+            guard VideoCatalog.isSubtitle(entry.name), matches.contains(entry.name) else { return nil }
+            if (entry.name as NSString).pathExtension.lowercased() == "idx" {
+                guard let companion = entry.companionName,
+                      VideoCatalog.subtitleCompanionName(for: entry.name, among: [entry.name, companion]) == companion else {
+                    return nil
+                }
+            }
+            return ExternalSubtitleChoice(id: Int.min + index, entry: entry)
         }
     }
 
@@ -1416,6 +1518,11 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         player.media = media
         self.vlcPlayer = player
         self.vlcPendingPlay = true
+        externalSubtitleTrackIDs.removeAll()
+        activeExternalSubtitleID = nil
+        initialExternalSubtitleID = externalSubtitles.first?.id
+        subtitleTracks = externalSubtitles.map { MediaTrackChoice(id: $0.id, title: $0.entry.name) }
+        selectedSubtitleTrackID = externalSubtitles.first?.id ?? -1
 
         vlcPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -1449,10 +1556,106 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             vlcBufferingStart = ProcessInfo.processInfo.systemUptime
             player.rate = playbackRate
             player.play()
+            if let initialID = initialExternalSubtitleID {
+                initialExternalSubtitleID = nil
+                subtitleLoadTask = Task { await loadExternalSubtitle(id: initialID, player: player) }
+            }
         }
     }
 
+    private func loadExternalSubtitle(id: Int, player: VLCMediaPlayer) async {
+        guard let choice = externalSubtitles.first(where: { $0.id == id }),
+              engine == .vlc, vlcPlayer === player else { return }
+        if let trackID = externalSubtitleTrackIDs[id] {
+            player.currentVideoSubTitleIndex = Int32(trackID)
+            activeExternalSubtitleID = id
+            selectedSubtitleTrackID = id
+            refreshVLCTrackMenus(player: player)
+            return
+        }
+
+        do {
+            let fileURL = try await externalSubtitleURL(for: choice)
+            guard !Task.isCancelled, engine == .vlc, vlcPlayer === player else { return }
+            let existingIDs = Set((player.videoSubTitlesIndexes as? [NSNumber])?.map(\.intValue) ?? [])
+            guard player.addPlaybackSlave(fileURL, type: .subtitle, enforce: true) == 0 else {
+                throw StreamProxyError.invalidRemoteResponse
+            }
+            var newTrackID: Int?
+            for _ in 0..<30 {
+                guard !Task.isCancelled, engine == .vlc, vlcPlayer === player else { return }
+                let indexes = (player.videoSubTitlesIndexes as? [NSNumber])?.map(\.intValue) ?? []
+                if let added = indexes.first(where: { $0 >= 0 && !existingIDs.contains($0) }) {
+                    newTrackID = added
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard let newTrackID else { throw StreamProxyError.invalidRemoteResponse }
+            externalSubtitleTrackIDs[id] = newTrackID
+            activeExternalSubtitleID = id
+            selectedSubtitleTrackID = id
+            refreshVLCTrackMenus(player: player)
+        } catch {
+            guard !Task.isCancelled else { return }
+            logger.warning("External subtitle load failed: \(error.localizedDescription, privacy: .public)")
+            activeExternalSubtitleID = nil
+            selectedSubtitleTrackID = Int(player.currentVideoSubTitleIndex)
+            refreshVLCTrackMenus(player: player)
+        }
+    }
+
+    private func externalSubtitleURL(for choice: ExternalSubtitleChoice) async throws -> URL {
+        if let cached = externalSubtitleFiles[choice.id] { return cached }
+        guard VideoCatalog.isSubtitle(choice.entry.name) else { throw StreamProxyError.invalidRemoteResponse }
+        if let localURL {
+            let file = localURL.deletingLastPathComponent().appendingPathComponent(choice.entry.name)
+            let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard values?.isRegularFile == true,
+                  values?.isSymbolicLink != true,
+                  let size = values?.fileSize, size > 0,
+                  Int64(size) <= SubtitleCatalog.maximumFileBytes else {
+                throw StreamProxyError.invalidRemoteResponse
+            }
+            externalSubtitleFiles[choice.id] = file
+            return file
+        }
+        guard let proxy else { throw StreamProxyError.invalidRemoteResponse }
+        let directory: URL
+        if let subtitleDirectory {
+            directory = subtitleDirectory
+        } else {
+            directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("NearviewSubtitles", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            subtitleDirectory = directory
+        }
+        let file = directory.appendingPathComponent(choice.entry.name)
+        try? FileManager.default.removeItem(at: file)
+        try await proxy.downloadSubtitle(named: choice.entry.name, to: file)
+        if let companionName = choice.entry.companionName {
+            guard VideoCatalog.isSubtitle(companionName),
+                  (companionName as NSString).pathExtension.lowercased() == "sub" else {
+                throw StreamProxyError.invalidRemoteResponse
+            }
+            let companionFile = directory.appendingPathComponent(companionName)
+            try? FileManager.default.removeItem(at: companionFile)
+            try await proxy.downloadSubtitle(named: companionName, to: companionFile)
+        }
+        externalSubtitleFiles[choice.id] = file
+        return file
+    }
+
     private func tearDownVLC() {
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
+        activeExternalSubtitleID = nil
+        externalSubtitleTrackIDs.removeAll()
         vlcPollTimer?.invalidate()
         vlcPollTimer = nil
         vlcPendingPlay = false
@@ -1623,15 +1826,20 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
         let sNames = player.videoSubTitlesNames as? [String] ?? []
         let sIndexes = (player.videoSubTitlesIndexes as? [NSNumber])?.map(\.intValue) ?? []
-        if sNames.count == sIndexes.count, !sIndexes.isEmpty {
-            let validSubs = zip(sIndexes, sNames).map { idx, title in
-                MediaTrackChoice(id: idx, title: idx < 0 ? "关闭字幕" : title)
-            }
-            if validSubs != subtitleTracks {
-                subtitleTracks = validSubs
-            }
+        guard sNames.count == sIndexes.count else { return }
+        let loadedIDs = Set(externalSubtitleTrackIDs.values)
+        let embedded = zip(sIndexes, sNames)
+            .filter { $0.0 >= 0 && !loadedIDs.contains($0.0) }
+            .map { MediaTrackChoice(id: $0.0, title: $0.1) }
+        guard !embedded.isEmpty || !externalSubtitles.isEmpty else {
+            subtitleTracks = []
             selectedSubtitleTrackID = Int(player.currentVideoSubTitleIndex)
+            return
         }
+        subtitleTracks = [MediaTrackChoice(id: -1, title: "关闭字幕")] + embedded + externalSubtitles.map {
+            MediaTrackChoice(id: $0.id, title: $0.entry.name)
+        }
+        selectedSubtitleTrackID = activeExternalSubtitleID ?? Int(player.currentVideoSubTitleIndex)
     }
 
     // MARK: - Unified Controls
@@ -1757,6 +1965,16 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     }
 
     func selectSubtitleTrack(_ id: Int) {
+        if engine == .vlc, id < -1, let player = vlcPlayer {
+            initialExternalSubtitleID = nil
+            subtitleLoadTask?.cancel()
+            subtitleLoadTask = Task { await loadExternalSubtitle(id: id, player: player) }
+            return
+        }
+        initialExternalSubtitleID = nil
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
+        activeExternalSubtitleID = nil
         selectedSubtitleTrackID = id
         switch engine {
         case .nativeAVPlayer:
@@ -1777,6 +1995,10 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         tearDownAVPlayer()
         tearDownVLC()
         proxy?.stop()
+        if let subtitleDirectory { try? FileManager.default.removeItem(at: subtitleDirectory) }
+        subtitleDirectory = nil
+        externalSubtitleFiles.removeAll()
+        externalSubtitles.removeAll()
         vlcContainerView = nil
         isPlaying = false
         isBuffering = false

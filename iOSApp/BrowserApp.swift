@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OSLog
 import SwiftUI
@@ -15,6 +16,17 @@ struct LocalVideoItem: Identifiable, Equatable, Sendable {
 }
 
 private enum LocalVideoStore {
+    private struct Ownership: Codable, Equatable {
+        let token: String
+        let names: [String]
+    }
+
+    private struct Manifest: Codable {
+        let version: Int
+        var videos: [String: Ownership]
+    }
+
+    private static let ownerAttribute = "com.nearview.subtitle-owner"
     static let folderName = "近映视频"
 
     static func directory() throws -> URL {
@@ -42,6 +54,18 @@ private enum LocalVideoStore {
         values.isExcludedFromBackup = true
         try? directory.setResourceValues(values)
         return directory
+    }
+
+    static func subtitleStageDirectory(for id: UUID) throws -> URL {
+        let directory = try downloadsStagingDirectory().appendingPathComponent("\(id.uuidString).subtitles", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return directory
+    }
+
+    static func removeDownloadArtifacts(for id: UUID) {
+        guard let staging = try? downloadsStagingDirectory() else { return }
+        try? FileManager.default.removeItem(at: staging.appendingPathComponent("\(id.uuidString).part"))
+        try? FileManager.default.removeItem(at: staging.appendingPathComponent("\(id.uuidString).subtitles"))
     }
 
     static func cleanupLegacyTmpPartials() {
@@ -90,23 +114,143 @@ private enum LocalVideoStore {
         return url
     }
 
-    static func destination(for name: String) throws -> URL {
-        guard VideoCatalog.isVideo(name) else { throw LocalVideoError.invalidName }
-        let dir = try directory()
-        let original = dir.appendingPathComponent(name, isDirectory: false)
-        guard FileManager.default.fileExists(atPath: original.path) else { return original }
-        let base = original.deletingPathExtension().lastPathComponent
-        let ext = original.pathExtension
+    static func ownedSubtitleNames(forVideo name: String) throws -> [String] {
+        let video = try fileURL(named: name)
+        var manifest = try readManifest()
+        let previous = manifest.videos
+        guard let ownership = resolveOwnership(forVideo: name, at: video, in: &manifest) else {
+            if previous != manifest.videos { try writeManifest(manifest) }
+            return []
+        }
+        if previous != manifest.videos { try writeManifest(manifest) }
+        let directory = video.deletingLastPathComponent()
+        return ownership.names.filter { subtitle in
+            guard VideoCatalog.isSubtitle(subtitle) else { return false }
+            let url = directory.appendingPathComponent(subtitle, isDirectory: false)
+            return isRegularFile(url, maximumSize: SubtitleCatalog.maximumFileBytes) && ownerToken(at: url) == ownership.token
+        }
+    }
+
+    static func bundleDestinations(videoName: String, subtitleNames: [String]) throws -> (video: URL, subtitles: [String: URL]) {
+        guard VideoCatalog.isVideo(videoName),
+              Set(subtitleNames).count == subtitleNames.count,
+              subtitleNames.allSatisfy({ VideoCatalog.renamedSubtitleName($0, matching: videoName, as: videoName) != nil }) else {
+            throw LocalVideoError.invalidName
+        }
+        let directory = try directory()
+        let source = URL(fileURLWithPath: videoName)
+        let base = source.deletingPathExtension().lastPathComponent
+        let ext = source.pathExtension
+        var candidate = videoName
         var suffix = 2
         while true {
-            let candidate = dir.appendingPathComponent("\(base) (\(suffix)).\(ext)", isDirectory: false)
-            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            let renamed = Dictionary(uniqueKeysWithValues: subtitleNames.compactMap { name in
+                VideoCatalog.renamedSubtitleName(name, matching: videoName, as: candidate).map { (name, $0) }
+            })
+            let paths = renamed.values.map { directory.appendingPathComponent($0, isDirectory: false) }
+            let videoURL = directory.appendingPathComponent(candidate, isDirectory: false)
+            if renamed.count == subtitleNames.count,
+               Set(renamed.values).count == renamed.count,
+               !FileManager.default.fileExists(atPath: videoURL.path),
+               paths.allSatisfy({ !FileManager.default.fileExists(atPath: $0.path) }) {
+                return (videoURL, Dictionary(uniqueKeysWithValues: renamed.map { ($0.key, directory.appendingPathComponent($0.value, isDirectory: false)) }))
+            }
+            candidate = "\(base) (\(suffix)).\(ext)"
             suffix += 1
         }
     }
 
+    static func installDownloadedBundle(videoPart: URL, videoName: String, stagedSubtitles: [String: URL]) throws -> URL {
+        let bundle = try bundleDestinations(videoName: videoName, subtitleNames: Array(stagedSubtitles.keys).sorted())
+        let videoValues = try videoPart.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard videoValues.isRegularFile == true, videoValues.isSymbolicLink != true, (videoValues.fileSize ?? 0) > 0 else {
+            throw LocalVideoError.unavailable
+        }
+        for (name, staged) in stagedSubtitles {
+            guard VideoCatalog.isSubtitle(name), isRegularFile(staged, maximumSize: SubtitleCatalog.maximumFileBytes) else {
+                throw LocalVideoError.unavailable
+            }
+        }
+
+        let token = UUID().uuidString
+        var moved: [(source: URL, destination: URL)] = []
+        do {
+            try FileManager.default.moveItem(at: videoPart, to: bundle.video)
+            moved.append((videoPart, bundle.video))
+            for name in stagedSubtitles.keys.sorted() {
+                guard let staged = stagedSubtitles[name], let destination = bundle.subtitles[name] else {
+                    throw LocalVideoError.unavailable
+                }
+                try FileManager.default.moveItem(at: staged, to: destination)
+                moved.append((staged, destination))
+            }
+            if !stagedSubtitles.isEmpty {
+                try setOwnerToken(token, at: bundle.video)
+                for subtitle in bundle.subtitles.values { try setOwnerToken(token, at: subtitle) }
+                var manifest = try readManifest()
+                manifest.videos[bundle.video.lastPathComponent] = Ownership(
+                    token: token,
+                    names: stagedSubtitles.keys.compactMap { bundle.subtitles[$0]?.lastPathComponent }.sorted()
+                )
+                try writeManifest(manifest)
+            }
+            return bundle.video
+        } catch {
+            for item in moved.reversed() where !FileManager.default.fileExists(atPath: item.source.path) {
+                try? FileManager.default.moveItem(at: item.destination, to: item.source)
+            }
+            throw error
+        }
+    }
+
     static func remove(named name: String) throws {
-        try FileManager.default.removeItem(at: fileURL(named: name))
+        guard VideoCatalog.isVideo(name) else { throw LocalVideoError.invalidName }
+        let directory = try directory()
+        let video = directory.appendingPathComponent(name, isDirectory: false)
+        guard isRegularFile(video, maximumSize: nil) else {
+            if !FileManager.default.fileExists(atPath: video.path) { return }
+            throw LocalVideoError.unavailable
+        }
+        var manifest = try readManifest()
+        let ownership = resolveOwnership(forVideo: name, at: video, in: &manifest)
+        let companions = (ownership?.names ?? []).filter { subtitle in
+            guard VideoCatalog.isSubtitle(subtitle) else { return false }
+            let url = directory.appendingPathComponent(subtitle, isDirectory: false)
+            return isRegularFile(url, maximumSize: nil) && ownership.map { ownerToken(at: url) == $0.token } == true
+        }
+        let quarantine = directory.appendingPathComponent(".nearview-remove-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: quarantine, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var moved: [(source: URL, destination: URL)] = []
+        do {
+            let videoTarget = quarantine.appendingPathComponent(name, isDirectory: false)
+            try FileManager.default.moveItem(at: video, to: videoTarget)
+            moved.append((video, videoTarget))
+            if let ownership,
+               !isRegularFile(videoTarget, maximumSize: nil) || ownerToken(at: videoTarget) != ownership.token {
+                throw LocalVideoError.unavailable
+            }
+            for subtitle in companions {
+                let source = directory.appendingPathComponent(subtitle, isDirectory: false)
+                let target = quarantine.appendingPathComponent(subtitle, isDirectory: false)
+                try FileManager.default.moveItem(at: source, to: target)
+                moved.append((source, target))
+            }
+            if let ownership {
+                manifest.videos = manifest.videos.filter {
+                    $0.value.token != ownership.token
+                }
+            } else {
+                manifest.videos.removeValue(forKey: name)
+            }
+            try writeManifest(manifest)
+            try? FileManager.default.removeItem(at: quarantine)
+        } catch {
+            for item in moved.reversed() where !FileManager.default.fileExists(atPath: item.source.path) {
+                try? FileManager.default.moveItem(at: item.destination, to: item.source)
+            }
+            try? FileManager.default.removeItem(at: quarantine)
+            throw error
+        }
     }
 
     static func availableDiskBytes() -> Int64? {
@@ -116,6 +260,88 @@ private enum LocalVideoStore {
             return nil
         }
         return available
+    }
+
+    private static func resolveOwnership(forVideo name: String, at url: URL, in manifest: inout Manifest) -> Ownership? {
+        guard let token = ownerToken(at: url) else {
+            manifest.videos.removeValue(forKey: name)
+            return nil
+        }
+        if let current = manifest.videos[name], current.token == token { return current }
+        guard let renamed = manifest.videos.first(where: { $0.value.token == token }) else {
+            manifest.videos.removeValue(forKey: name)
+            return nil
+        }
+        manifest.videos.removeValue(forKey: name)
+        manifest.videos.removeValue(forKey: renamed.key)
+        manifest.videos[name] = renamed.value
+        return renamed.value
+    }
+
+    private static func ownershipDirectory() throws -> URL {
+        let support = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let directory = support.appendingPathComponent("Nearview", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return directory
+    }
+
+    private static func manifestURL() throws -> URL {
+        try ownershipDirectory().appendingPathComponent("local-subtitle-ownership-v1.json", isDirectory: false)
+    }
+
+    private static func readManifest() throws -> Manifest {
+        let url = try manifestURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return Manifest(version: 1, videos: [:]) }
+        let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
+        guard manifest.version == 1,
+              manifest.videos.allSatisfy({ video, ownership in
+                  VideoCatalog.isVideo(video) && !ownership.token.isEmpty &&
+                      Set(ownership.names).count == ownership.names.count && ownership.names.allSatisfy(VideoCatalog.isSubtitle)
+              }) else { throw CocoaError(.coderReadCorrupt) }
+        return manifest
+    }
+
+    private static func writeManifest(_ manifest: Manifest) throws {
+        let data = try JSONEncoder().encode(manifest)
+        try data.write(to: manifestURL(), options: .atomic)
+    }
+
+    private static func isRegularFile(_ url: URL, maximumSize: Int64?) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let size = values.fileSize, size > 0 else { return false }
+        return maximumSize.map { Int64(size) <= $0 } ?? true
+    }
+
+    private static func ownerToken(at url: URL) -> String? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { return nil }
+        let size = url.path.withCString { path in
+            ownerAttribute.withCString { getxattr(path, $0, nil, 0, 0, 0) }
+        }
+        guard size > 0, size <= 128 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: size)
+        let count = url.path.withCString { path in
+            ownerAttribute.withCString { getxattr(path, $0, &bytes, bytes.count, 0, 0) }
+        }
+        guard count == size else { return nil }
+        return String(bytes: bytes, encoding: .utf8)
+    }
+
+    private static func setOwnerToken(_ token: String, at url: URL) throws {
+        let bytes = Array(token.utf8)
+        let result = url.path.withCString { path in
+            ownerAttribute.withCString { name in
+                bytes.withUnsafeBytes { setxattr(path, name, $0.baseAddress, bytes.count, 0, 0) }
+            }
+        }
+        guard result == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
     }
 }
 
@@ -834,6 +1060,7 @@ private final class BrowserModel: ObservableObject {
                 playback = PinnedVLCPlayback(
                     localURL: verifiedURL,
                     filename: localItem.name,
+                    localSubtitleNames: (try? LocalVideoStore.ownedSubtitleNames(forVideo: localItem.name)) ?? [],
                     onError: onError
                 )
             }
@@ -934,9 +1161,11 @@ private final class BrowserModel: ObservableObject {
 
         if runningDownloadID == id {
             let downloader = runningDownloader
+            let work = runningDownloadSwiftTask
             runningDownloadID = nil
             runningDownloader = nil
             runningDownloadSwiftTask = nil
+            work?.cancel()
             downloader?.suspend()
             pumpDownloadQueue()
         }
@@ -955,16 +1184,18 @@ private final class BrowserModel: ObservableObject {
         let removed = downloadTasks.remove(at: index)
         persistDownloads()
 
-        if runningDownloadID == id {
-            let downloader = runningDownloader
+        let isRunning = runningDownloadID == id
+        let downloader = isRunning ? runningDownloader : nil
+        let work = isRunning ? runningDownloadSwiftTask : nil
+        if isRunning {
             runningDownloadID = nil
             runningDownloader = nil
             runningDownloadSwiftTask = nil
-            downloader?.cancelAndRemovePart()
-            pumpDownloadQueue()
-        } else if let partURL = try? partFileURL(for: removed.id) {
-            try? FileManager.default.removeItem(at: partURL)
         }
+        work?.cancel()
+        downloader?.cancelAndRemovePart()
+        LocalVideoStore.removeDownloadArtifacts(for: removed.id)
+        if isRunning { pumpDownloadQueue() }
     }
 
     private func cancelAllActiveDownloadsOnUnpair() {
@@ -975,9 +1206,7 @@ private final class BrowserModel: ObservableObject {
         runningDownloadSwiftTask = nil
         downloader?.cancelAndRemovePart()
         for task in downloadTasks {
-            if let url = try? partFileURL(for: task.id) {
-                try? FileManager.default.removeItem(at: url)
-            }
+            LocalVideoStore.removeDownloadArtifacts(for: task.id)
         }
         downloadTasks.removeAll()
         persistDownloads()
@@ -1007,6 +1236,127 @@ private final class BrowserModel: ObservableObject {
         }
     }
 
+    private func stageSubtitleFiles(
+        _ catalog: SubtitleCatalog,
+        for record: DownloadTaskRecord,
+        using payload: PairingPayload
+    ) async throws -> [String: URL] {
+        guard !catalog.fileNames.isEmpty else { return [:] }
+        let directory = try LocalVideoStore.subtitleStageDirectory(for: record.id)
+        var endpoint = payload
+        var files: [String: URL] = [:]
+        for name in catalog.fileNames {
+            try Task.checkCancellation()
+            let destination = directory.appendingPathComponent(name, isDirectory: false)
+            try? FileManager.default.removeItem(at: destination)
+            endpoint = try await downloadSubtitleSidecar(
+                named: name,
+                pathComponents: record.pathComponents,
+                to: destination,
+                using: endpoint
+            )
+            files[name] = destination
+        }
+        return files
+    }
+
+    private func downloadSubtitleSidecar(
+        named name: String,
+        pathComponents: [String],
+        to destination: URL,
+        using payload: PairingPayload
+    ) async throws -> PairingPayload {
+        guard VideoCatalog.isSubtitle(name), !FileManager.default.fileExists(atPath: destination.path) else {
+            throw PinnedDownloadError.invalidResponse
+        }
+        var endpoint = payload
+        var triedBonjour = false
+        while true {
+            try Task.checkCancellation()
+            guard let url = endpoint.url(
+                pathComponents: ["__nearview_subtitle"],
+                query: [URLQueryItem(name: "path", value: (pathComponents + [name]).joined(separator: "/"))]
+            ) else { throw BrowserError.invalidPath }
+            let session = sessionPool.session(for: endpoint)
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue(endpoint.basicAuthorizationHeader, forHTTPHeaderField: "Authorization")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            do {
+                var headRequest = request
+                headRequest.httpMethod = "HEAD"
+                let (_, headResponse) = try await session.data(for: headRequest)
+                guard let head = headResponse as? HTTPURLResponse, head.url == url else {
+                    throw PinnedDownloadError.invalidResponse
+                }
+                guard head.statusCode == 200,
+                      let expectedSize = head.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init),
+                      expectedSize > 0, expectedSize <= SubtitleCatalog.maximumFileBytes else {
+                    throw PinnedDownloadError.httpStatus(head.statusCode == 200 ? 413 : head.statusCode)
+                }
+                if let available = LocalVideoStore.availableDiskBytes(), expectedSize + 32 * 1_024 * 1_024 > available {
+                    throw PinnedDownloadError.insufficientDiskSpace
+                }
+                let (temporaryURL, response) = try await session.download(for: request)
+                defer { try? FileManager.default.removeItem(at: temporaryURL) }
+                guard let http = response as? HTTPURLResponse, http.url == url else {
+                    try? FileManager.default.removeItem(at: temporaryURL)
+                    throw PinnedDownloadError.invalidResponse
+                }
+                guard http.statusCode == 200 else {
+                    try? FileManager.default.removeItem(at: temporaryURL)
+                    throw PinnedDownloadError.httpStatus(http.statusCode)
+                }
+                let attrs = try FileManager.default.attributesOfItem(atPath: temporaryURL.path)
+                guard let size = (attrs[.size] as? NSNumber)?.int64Value,
+                      size > 0, size <= SubtitleCatalog.maximumFileBytes else {
+                    try? FileManager.default.removeItem(at: temporaryURL)
+                    throw PinnedDownloadError.invalidResponse
+                }
+                try Task.checkCancellation()
+                try FileManager.default.moveItem(at: temporaryURL, to: destination)
+                return endpoint
+            } catch {
+                let value = error as NSError
+                if value.domain == NSURLErrorDomain, [-1001, -1004, -1005, -1009].contains(value.code) {
+                    sessionPool.reset(matching: session)
+                    if !triedBonjour, !Task.isCancelled, let discovered = await PeerDiscovery().resolve(endpoint) {
+                        triedBonjour = true
+                        try? rememberEndpoint(discovered, replacing: endpoint)
+                        endpoint = discovered
+                        continue
+                    }
+                }
+                throw error
+            }
+        }
+    }
+
+    private func remoteSubtitleCatalog(for record: DownloadTaskRecord, using payload: PairingPayload) async throws -> (SubtitleCatalog, PairingPayload) {
+        let (data, endpoint) = try await requestRemote(
+            payload,
+            url: { candidate in
+                candidate.url(
+                    pathComponents: ["__nearview_subtitles"],
+                    query: [URLQueryItem(name: "path", value: record.pathComponents.joined(separator: "/"))]
+                )
+            },
+            maximumBytes: SubtitleCatalog.maximumEncodedBytes
+        )
+        return (try SubtitleCatalog.decode(data, videoName: record.name), endpoint)
+    }
+
+    private func installDownloadedBundle(
+        _ partURL: URL,
+        for record: DownloadTaskRecord,
+        catalog: SubtitleCatalog,
+        using payload: PairingPayload
+    ) async throws {
+        let staged = try await stageSubtitleFiles(catalog, for: record, using: payload)
+        guard runningDownloadID == record.id else { throw CancellationError() }
+        _ = try LocalVideoStore.installDownloadedBundle(videoPart: partURL, videoName: record.name, stagedSubtitles: staged)
+    }
+
     private func runSingleDownload(record: DownloadTaskRecord, initialPayload: PairingPayload) async {
         do {
             let stagingDir = try LocalVideoStore.downloadsStagingDirectory()
@@ -1021,6 +1371,8 @@ private final class BrowserModel: ObservableObject {
                 try? rememberEndpoint(discovered, replacing: activePayload)
                 activePayload = discovered
             }
+            let (subtitleCatalog, catalogEndpoint) = try await remoteSubtitleCatalog(for: record, using: activePayload)
+            activePayload = catalogEndpoint
             guard let originURL = activePayload.url(pathComponents: record.pathComponents) else {
                 throw BrowserError.invalidPath
             }
@@ -1067,13 +1419,13 @@ private final class BrowserModel: ObservableObject {
             guard (attrs[.size] as? NSNumber)?.int64Value == finalSize, finalSize > 0 else {
                 throw LocalVideoError.unavailable
             }
-            let destination = try LocalVideoStore.destination(for: record.name)
-            try FileManager.default.moveItem(at: partURL, to: destination)
+            try await installDownloadedBundle(partURL, for: record, catalog: subtitleCatalog, using: activePayload)
 
             downloadTasks.remove(at: idx)
             runningDownloadID = nil
             runningDownloader = nil
             runningDownloadSwiftTask = nil
+            LocalVideoStore.removeDownloadArtifacts(for: record.id)
             persistDownloads()
             reloadLocalVideos()
             pumpDownloadQueue()

@@ -102,11 +102,68 @@ final class VideoIndex: @unchecked Sendable {
         }
     }
 
-    /// 通过受控 rootDescriptor 逐级 `openat(..., O_NOFOLLOW)` 只读打开视频原文件，免疫符号链接越权与路径穿越。
+    /// Open media only beneath the selected shared root; symlinks and path traversal are rejected.
     func openVideoFile(relativeComponents: [String]) throws -> OpenedVideoFile {
+        try openFile(relativeComponents: relativeComponents, isSubtitle: false)
+    }
+
+    func openSubtitleFile(relativeComponents: [String]) throws -> OpenedVideoFile {
+        try openFile(relativeComponents: relativeComponents, isSubtitle: true)
+    }
+
+    func subtitleCatalog(forVideoComponents components: [String]) throws -> SubtitleCatalog {
+        guard let videoName = components.last, VideoCatalog.isVideo(videoName),
+              components.allSatisfy(VideoCatalog.validName) else {
+            throw VideoFileAccessError.notFound
+        }
+        let video = try openVideoFile(relativeComponents: components)
+        close(video.descriptor)
+
+        let directoryPath = components.dropLast().joined(separator: "/")
+        let descriptor = try openDirectory(directoryPath)
+        defer { close(descriptor) }
+        let copied = dup(descriptor)
+        guard copied >= 0, let directory = fdopendir(copied) else {
+            if copied >= 0 { close(copied) }
+            throw posixError()
+        }
+        defer { closedir(directory) }
+        rewinddir(directory)
+
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let item = readdir(directory) else {
+                if errno != 0 { throw posixError() }
+                break
+            }
+            var entry = item.pointee
+            guard let name = withUnsafePointer(to: &entry.d_name, { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: Int(entry.d_namlen) + 1) {
+                    String(validatingCString: $0)
+                }
+            }), VideoCatalog.subtitleVariantSuffix(videoName: videoName, subtitleName: name) != nil,
+               entry.d_type != UInt8(DT_LNK) else { continue }
+            var info = stat()
+            guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                  info.st_size > 0, info.st_size <= SubtitleCatalog.maximumFileBytes else { continue }
+            if names.count < SubtitleCatalog.maximumCandidateNames {
+                names.append(name)
+            } else if let last = names.max(by: { $0.localizedStandardCompare($1) == .orderedAscending }),
+                      name.localizedStandardCompare(last) == .orderedAscending,
+                      let lastIndex = names.firstIndex(of: last) {
+                names[lastIndex] = name
+            }
+        }
+        names.sort { $0.localizedStandardCompare($1) == .orderedAscending }
+        return SubtitleCatalog.matching(videoName: videoName, siblingNames: names)
+    }
+
+    private func openFile(relativeComponents: [String], isSubtitle: Bool) throws -> OpenedVideoFile {
         guard !relativeComponents.isEmpty,
               let fileName = relativeComponents.last,
-              VideoCatalog.isVideo(fileName),
+              (isSubtitle ? VideoCatalog.isSubtitle(fileName) : VideoCatalog.isVideo(fileName)),
               relativeComponents.allSatisfy(VideoCatalog.validName) else {
             throw VideoFileAccessError.notFound
         }
@@ -132,21 +189,19 @@ final class VideoIndex: @unchecked Sendable {
         var info = stat()
         guard fstat(fileFD, &info) == 0,
               (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
-              info.st_size > 0 else {
+              info.st_size > 0,
+              !isSubtitle || info.st_size <= SubtitleCatalog.maximumFileBytes else {
             close(fileFD)
             throw VideoFileAccessError.notFound
         }
 
-        // 开启内核顺序预读，提升大码率 4K 视频与整片下载吞吐
-        _ = fcntl(fileFD, F_RDAHEAD, 1)
-
+        if !isSubtitle { _ = fcntl(fileFD, F_RDAHEAD, 1) }
         let ext = (fileName as NSString).pathExtension.lowercased()
-        let contentType = Self.mimeType(forExtension: ext)
         return OpenedVideoFile(
             descriptor: fileFD,
             size: Int64(info.st_size),
             etag: NearviewSourceVersion.fromStat(info),
-            contentType: contentType
+            contentType: Self.mimeType(forExtension: ext)
         )
     }
 

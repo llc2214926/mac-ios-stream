@@ -567,13 +567,29 @@ final class PairingGateway: @unchecked Sendable {
                 replyJSON(client, body: try JSONEncoder().encode(status), head: request.method == "HEAD", keepAlive: keepAlive)
             } else if suffix == "__nearview_catalog" {
                 try serveCatalog(components: components, method: request.method, client: client, keepAlive: keepAlive)
+            } else if suffix == "__nearview_subtitles" {
+                serveSubtitleCatalog(components: components, method: request.method, client: client, keepAlive: keepAlive)
+            } else if suffix == "__nearview_subtitle" {
+                let items = components.queryItems ?? []
+                guard items.count == 1, items[0].name == "path",
+                      let path = items[0].value, !path.isEmpty else {
+                    replyJSON(client, status: 400, body: Data("字幕请求路径无效。".utf8), head: request.method == "HEAD", keepAlive: keepAlive)
+                    return
+                }
+                let pathParts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+                guard let name = pathParts.last, VideoCatalog.isSubtitle(name),
+                      pathParts.allSatisfy({ VideoCatalog.validEntryName($0) }) else {
+                    replyJSON(client, status: 400, body: Data("字幕请求路径无效。".utf8), head: request.method == "HEAD", keepAlive: keepAlive)
+                    return
+                }
+                serveSharedFile(pathParts: pathParts, isSubtitle: true, request: request, client: client, keepAlive: keepAlive)
             } else {
                 let pathParts = suffix.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
                 guard !pathParts.isEmpty else {
                     replyJSON(client, status: 404, body: Data(), head: request.method == "HEAD", keepAlive: keepAlive)
                     return
                 }
-                serveVideoFile(pathParts: pathParts, request: request, client: client, keepAlive: keepAlive)
+                serveSharedFile(pathParts: pathParts, isSubtitle: false, request: request, client: client, keepAlive: keepAlive)
             }
         } catch DeviceRegistry.Failure.unauthorized {
             replyJSON(client, status: 401, body: Data(DeviceRegistry.Failure.unauthorized.localizedDescription.utf8), keepAlive: false)
@@ -625,8 +641,55 @@ final class PairingGateway: @unchecked Sendable {
         replyJSON(client, body: result.data, head: method == "HEAD", keepAlive: keepAlive)
     }
 
-    private func serveVideoFile(
+    private func serveSubtitleCatalog(
+        components: URLComponents,
+        method: String,
+        client: Client,
+        keepAlive: Bool
+    ) {
+        let items = components.queryItems ?? []
+        guard items.count == 1, items[0].name == "path",
+              let path = items[0].value, !path.isEmpty else {
+            replyJSON(client, status: 400, body: Data("字幕查询参数无效。".utf8), head: method == "HEAD", keepAlive: keepAlive)
+            return
+        }
+        let pathParts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard let videoName = pathParts.last, VideoCatalog.isVideo(videoName),
+              pathParts.allSatisfy(VideoCatalog.validEntryName) else {
+            replyJSON(client, status: 400, body: Data("字幕查询路径无效。".utf8), head: method == "HEAD", keepAlive: keepAlive)
+            return
+        }
+
+        let index = videoIndex
+        diskQueue.async { [weak self, weak client] in
+            let result = Result {
+                let catalog = try index.subtitleCatalog(forVideoComponents: pathParts)
+                let data = try JSONEncoder().encode(catalog)
+                guard data.count <= SubtitleCatalog.maximumEncodedBytes else { throw GatewayError.badRequest }
+                return data
+            }
+            guard let self else { return }
+            self.queue.async { [weak self, weak client] in
+                guard let self, let client, !self.stopped, !client.closed else { return }
+                switch result {
+                case .success(let data):
+                    self.replyJSON(client, body: data, head: method == "HEAD", keepAlive: keepAlive)
+                case .failure:
+                    self.replyJSON(
+                        client,
+                        status: 404,
+                        body: Data("视频或匹配字幕不存在。".utf8),
+                        head: method == "HEAD",
+                        keepAlive: keepAlive
+                    )
+                }
+            }
+        }
+    }
+
+    private func serveSharedFile(
         pathParts: [String],
+        isSubtitle: Bool,
         request: GatewayRequest,
         client: Client,
         keepAlive: Bool
@@ -634,7 +697,12 @@ final class PairingGateway: @unchecked Sendable {
         let index = videoIndex
         let joinedPath = pathParts.joined(separator: "/")
         diskQueue.async { [weak self, weak client] in
-            let openResult = Result { try index.openVideoFile(relativeComponents: pathParts) }
+            let openResult = Result {
+                if isSubtitle {
+                    return try index.openSubtitleFile(relativeComponents: pathParts)
+                }
+                return try index.openVideoFile(relativeComponents: pathParts)
+            }
             guard let self else {
                 if case .success(let opened) = openResult { Darwin.close(opened.descriptor) }
                 return
