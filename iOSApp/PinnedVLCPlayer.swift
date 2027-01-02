@@ -328,7 +328,6 @@ final class LocalMediaProxy: @unchecked Sendable {
     }
 
     private let pathComponents: [String]
-    private let fileExtension: String
     private let expectedLocalPath: String
     private let onFatalRemoteError: @Sendable (Error) -> Void
     private let onTransferRate: @Sendable (Double) -> Void
@@ -368,7 +367,6 @@ final class LocalMediaProxy: @unchecked Sendable {
 
         let rawExt = (filename as NSString).pathExtension.lowercased()
         let ext = VideoCatalog.videoExtensions.contains(rawExt) ? rawExt : "mp4"
-        self.fileExtension = ext
         let token = try PairingSecrets.randomHex(bytes: 24)
         self.expectedLocalPath = "/\(token)/video.\(ext)"
         self.cachedContentType = UTType(filenameExtension: ext)?.preferredMIMEType
@@ -451,11 +449,7 @@ final class LocalMediaProxy: @unchecked Sendable {
     func downloadSubtitle(named name: String, to destination: URL) async throws {
         guard VideoCatalog.isSubtitle(name) else { throw StreamProxyError.invalidRemoteResponse }
         let (payload, session) = stateLock.withLock { (currentPayload, upstreamSession) }
-        let subtitlePath = Array(pathComponents.dropLast()) + [name]
-        guard let url = payload.url(
-            pathComponents: ["__nearview_subtitle"],
-            query: [URLQueryItem(name: "path", value: subtitlePath.joined(separator: "/"))]
-        ) else {
+        guard let url = VideoCatalog.subtitleURL(payload: payload, videoPath: pathComponents, name: name) else {
             throw StreamProxyError.invalidRemoteResponse
         }
         var request = URLRequest(url: url)
@@ -815,6 +809,7 @@ final class LocalMediaProxy: @unchecked Sendable {
                 NearviewDiagnosticLog.info("proxy", "Bootstrap ok size=\(len) prefetched=\(headChunk.count) ms=\(ms)")
                 return (len, mime, validator)
             } catch {
+                guard !Task.isCancelled, (error as? URLError)?.code != .cancelled else { throw CancellationError() }
                 let nsErr = error as NSError
                 if nsErr.domain == NSURLErrorDomain, [-1001, -1004, -1005, -1009].contains(nsErr.code) {
                     resetUpstreamSession(matching: session)
@@ -822,6 +817,7 @@ final class LocalMediaProxy: @unchecked Sendable {
                 if !didTryBonjour, nsErr.domain == NSURLErrorDomain, !Task.isCancelled {
                     didTryBonjour = true
                     if let resolved = await PeerDiscovery().resolve(payload) {
+                        try Task.checkCancellation()
                         updateEndpoint(resolved)
                         continue
                     }
@@ -842,7 +838,8 @@ final class LocalMediaProxy: @unchecked Sendable {
             upstreamSession = Self.makeSession(for: currentPayload)
             return previous
         }
-        oldSession?.invalidateAndCancel()
+        // 只切换后续请求的连接池，不打断同一会话中其他正常的 Range 窗口。
+        oldSession?.finishTasksAndInvalidate()
     }
 
     private func updateEndpoint(_ updated: PairingPayload) {
@@ -919,6 +916,7 @@ final class LocalMediaProxy: @unchecked Sendable {
                     fetched += partial
                     retries = 0
                 }
+                guard !Task.isCancelled, (error as? URLError)?.code != .cancelled else { throw CancellationError() }
                 let nsErr = error as NSError
                 if nsErr.domain == NSURLErrorDomain, [-1001, -1004, -1005, -1009].contains(nsErr.code) {
                     resetUpstreamSession(matching: session)
@@ -926,6 +924,7 @@ final class LocalMediaProxy: @unchecked Sendable {
                 if !didTryBonjour, nsErr.domain == NSURLErrorDomain, !Task.isCancelled {
                     didTryBonjour = true
                     if let resolved = await PeerDiscovery().resolve(payload) {
+                        try Task.checkCancellation()
                         updateEndpoint(resolved)
                         continue
                     }
@@ -1055,12 +1054,23 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     var vlcPlayerInstance: VLCMediaPlayer? { vlcPlayer }
 
     private var proxy: LocalMediaProxy?
+    private var proxyStartTask: Task<URL, Error>?
     private let localURL: URL?
     private let localSubtitleNames: [String]
     private let onError: @Sendable (Error) -> Void
     private let logger = Logger(subsystem: "app.nearview.ios", category: "playback")
 
+    private enum EngineStart {
+        case native(AVURLAsset)
+        case vlc(seek: Double)
+    }
+
     private var resolvedStreamURL: URL?
+    private var pendingStart: EngineStart?
+    private var isInBackground = false
+    private var wantsPlayback = true
+    private var shouldPlay: Bool { wantsPlayback && !isInBackground && !didStop && !didReportError }
+
     private var avPlayer: AVPlayer? {
         didSet { avPlayerInstance = avPlayer }
     }
@@ -1089,7 +1099,9 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     private var externalSubtitleFiles: [Int: URL] = [:]
     private var externalSubtitleTrackIDs: [Int: Int] = [:]
     private var activeExternalSubtitleID: Int?
-    private var initialExternalSubtitleID: Int?
+    // 属于当前影片而非某个 VLC 实例：nil 表示自动，-1 表示用户已关闭字幕。
+    private var vlcSubtitlePreference: Int?
+    private var initialVLCSubtitleID: Int? { vlcSubtitlePreference ?? externalSubtitles.first?.id }
     private var subtitleLoadTask: Task<Void, Never>?
     private var subtitleDirectory: URL?
 
@@ -1141,14 +1153,22 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
     func start() async throws {
         guard !didStop else { throw CancellationError() }
-        activateAudioSession()
         let startUptime = ProcessInfo.processInfo.systemUptime
 
         do {
+            try Task.checkCancellation()
             let url: URL
             if let proxy {
-                status = "正在连接 Mac…"
-                url = try await proxy.start()
+                if shouldPlay { status = "正在连接 Mac…" }
+                // stop() 也要能立即中止尚无 URLSessionTask 的 Bonjour 寻址和重试等待。
+                let task = Task { try await proxy.start() }
+                proxyStartTask = task
+                defer { proxyStartTask = nil }
+                url = try await withTaskCancellationHandler {
+                    try await task.value
+                } onCancel: {
+                    task.cancel()
+                }
             } else if let localURL {
                 url = localURL
             } else {
@@ -1158,30 +1178,30 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             guard !didStop, !didReportError else { throw CancellationError() }
             resolvedStreamURL = url
             try await discoverExternalSubtitles()
+            try Task.checkCancellation()
+            guard !didStop, !didReportError else { throw CancellationError() }
 
             if VideoCatalog.prefersNativeAVPlayer(filename) && externalSubtitles.isEmpty {
-                status = "正在准备硬件解码…"
+                if shouldPlay { status = "正在准备硬件解码…" }
                 let probeStart = ProcessInfo.processInfo.systemUptime
-                if let preparedAsset = await prepareNativeAVAsset(url: url) {
-                    guard !didStop, !didReportError else { throw CancellationError() }
+                let preparedAsset = await prepareNativeAVAsset(url: url)
+                try Task.checkCancellation()
+                guard !didStop, !didReportError else { throw CancellationError() }
+                if let preparedAsset {
                     let probeMs = Int((ProcessInfo.processInfo.systemUptime - probeStart) * 1_000)
                     let totalMs = Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1_000)
                     NearviewDiagnosticLog.info("playback", "Native AVPlayer ready file=\(filename) probeMs=\(probeMs) totalMs=\(totalMs)")
-                    startAVPlayer(with: preparedAsset, streamURL: url)
+                    startEngine(.native(preparedAsset))
                     return
                 }
-                guard !didStop, !didReportError else { return }
                 let probeMs = Int((ProcessInfo.processInfo.systemUptime - probeStart) * 1_000)
                 logger.info("Falling back to VLC after \(probeMs)ms for: \(self.filename, privacy: .public)")
                 NearviewDiagnosticLog.info("playback", "Falling back to VLC file=\(filename) probeMs=\(probeMs)")
             }
 
-            guard !didStop, !didReportError else { return }
-            startVLCPlayer(with: url)
+            startEngine(.vlc(seek: 0))
         } catch {
-            if !didStop && !(error is CancellationError) {
-                stop()
-            }
+            stop()
             throw error
         }
     }
@@ -1198,15 +1218,14 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 return
             }
         } else if localURL != nil {
-            catalog = SubtitleCatalog.matching(videoName: filename, siblingNames: localSubtitleNames)
+            catalog = SubtitleCatalog.owned(fileNames: localSubtitleNames)
         } else {
             catalog = SubtitleCatalog(entries: [])
         }
 
-        let siblingNames = catalog.entries.flatMap { entry in
-            [entry.name] + (entry.companionName.map { [$0] } ?? [])
-        }
-        let matches = Set(VideoCatalog.matchingSubtitleNames(videoName: filename, subtitleNames: siblingNames))
+        // 本地已按归属校验，视频改名后字幕仍可保留原名。远端仍按视频文件名匹配。
+        let matches = localURL != nil ? Set(localSubtitleNames)
+            : Set(VideoCatalog.matchingSubtitleNames(videoName: filename, subtitleNames: catalog.fileNames))
         externalSubtitles = catalog.entries.enumerated().compactMap { index, entry in
             guard VideoCatalog.isSubtitle(entry.name), matches.contains(entry.name) else { return nil }
             if (entry.name as NSString).pathExtension.lowercased() == "idx" {
@@ -1216,6 +1235,24 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 }
             }
             return ExternalSubtitleChoice(id: Int.min + index, entry: entry)
+        }
+    }
+
+    // 探测完成、AV 回退、VLC 重建统一遵循暂停意图；只在用户继续时创建待启动的引擎。
+    private func startEngine(_ start: EngineStart) {
+        guard !didStop, !didReportError, let url = resolvedStreamURL else { return }
+        guard shouldPlay else {
+            pendingStart = start
+            canControl = !isInBackground
+            isBuffering = false
+            status = "已暂停"
+            return
+        }
+        pendingStart = nil
+        activateAudioSession()
+        switch start {
+        case .native(let asset): startAVPlayer(with: asset)
+        case .vlc(let seek): startVLCPlayer(with: url, initialSeekSeconds: seek)
         }
     }
 
@@ -1290,7 +1327,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
     // MARK: - Native AVPlayer Engine
 
-    private func startAVPlayer(with asset: AVURLAsset, streamURL: URL) {
+    private func startAVPlayer(with asset: AVURLAsset) {
         tearDownVLC()
         engine = .nativeAVPlayer
         isBuffering = true
@@ -1302,20 +1339,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
-        player.defaultRate = playbackRate
         self.avPlayer = player
-
-        // 启动首帧守护：若 10 秒内 AVPlayerItem 仍停留在 unknown 未就绪且无远端网络故障，自动无缝回退 VLC
-        avStartupWatchdogTask?.cancel()
-        avStartupWatchdogTask = Task { @MainActor [weak self, weak item] in
-            try? await Task.sleep(for: .seconds(10))
-            guard let self, !Task.isCancelled, !self.didStop, !self.didReportError,
-                  self.engine == .nativeAVPlayer, self.avPlayer === player,
-                  let item, item.status == .unknown, !self.isPlaying else { return }
-            NearviewDiagnosticLog.error("playback", "AVPlayerItem stayed unknown >10s, switching to VLC file=\(self.filename)")
-            self.tearDownAVPlayer()
-            self.startVLCPlayer(with: streamURL)
-        }
 
         item.publisher(for: \.status, options: [.initial, .new])
             .receive(on: DispatchQueue.main)
@@ -1328,12 +1352,12 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 case .readyToPlay:
                     self.avStartupWatchdogTask?.cancel()
                     self.avStartupWatchdogTask = nil
-                    self.canControl = true
+                    self.canControl = !self.isInBackground
                     let seconds = item.duration.seconds
                     if seconds.isFinite && seconds > 0 {
                         self.duration = seconds
                     }
-                    if player.timeControlStatus == .playing {
+                    if self.shouldPlay, player.timeControlStatus == .playing {
                         self.isBuffering = false
                         self.isPlaying = true
                         self.status = "正在播放"
@@ -1345,11 +1369,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                     guard !self.didReportError else { return }
                     self.logger.error("AVPlayerItem failed, switching seamlessly to VLC fallback")
                     NearviewDiagnosticLog.error("playback", "AVPlayerItem failed err=\(item.error?.localizedDescription ?? "unknown"), switching to VLC")
-                    let resumeSeconds = self.currentTime
-                    self.tearDownAVPlayer()
-                    if let fallbackURL = self.resolvedStreamURL {
-                        self.startVLCPlayer(with: fallbackURL, initialSeekSeconds: resumeSeconds)
-                    }
+                    self.startEngine(.vlc(seek: self.currentTime))
                 default:
                     break
                 }
@@ -1362,6 +1382,10 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 guard let self, !self.didStop,
                       self.engine == .nativeAVPlayer,
                       let player, self.avPlayer === player else { return }
+                guard self.shouldPlay else {
+                    if player.timeControlStatus != .paused { player.pause() }
+                    return
+                }
                 switch controlStatus {
                 case .playing:
                     self.isPlaying = true
@@ -1389,7 +1413,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                 guard let self, !self.didStop,
                       self.engine == .nativeAVPlayer,
                       let player, self.avPlayer === player else { return }
-                if likelyToKeepUp && player.timeControlStatus == .playing {
+                if self.shouldPlay, likelyToKeepUp, player.timeControlStatus == .playing {
                     self.isBuffering = false
                     self.isPlaying = true
                     self.canControl = true
@@ -1422,7 +1446,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                     self.lastAVObservedSeconds = secs
                     self.currentTime = secs
                     // 兜底：只要播放时钟已在实质推进，立即消除“正在缓冲”浮层
-                    if player.rate > 0, previous >= 0, secs > previous + 0.05 {
+                    if self.shouldPlay, player.rate > 0, previous >= 0, secs > previous + 0.05 {
                         self.isPlaying = true
                         self.isBuffering = false
                         self.canControl = true
@@ -1435,13 +1459,31 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             }
         }
 
+        playAVPlayer(player)
+    }
+
+    private func playAVPlayer(_ player: AVPlayer) {
+        guard shouldPlay, let item = player.currentItem else { return }
+        player.defaultRate = playbackRate
         player.play()
+
+        // 首帧守护只计入实际等待播放的时间，暂停后继续时重新计时。
+        avStartupWatchdogTask?.cancel()
+        guard item.status == .unknown else { return }
+        avStartupWatchdogTask = Task { @MainActor [weak self, weak item] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, !Task.isCancelled, self.shouldPlay,
+                  self.engine == .nativeAVPlayer, self.avPlayer === player,
+                  let item, item.status == .unknown, !self.isPlaying else { return }
+            NearviewDiagnosticLog.error("playback", "AVPlayerItem stayed unknown >10s, switching to VLC file=\(self.filename)")
+            self.startEngine(.vlc(seek: self.currentTime))
+        }
     }
 
     private func loadAVMediaSelectionTracks(from asset: AVURLAsset, item: AVPlayerItem) {
         Task { @MainActor [weak self] in
             guard let self, !self.didStop else { return }
-            if let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible) {
+            if let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible), self.avPlayer?.currentItem === item {
                 self.avAudioGroup = audioGroup
                 self.avAudioOptions = audioGroup.options
                 self.audioTracks = audioGroup.options.enumerated().map { idx, opt in
@@ -1452,7 +1494,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
                     self.selectedAudioTrackID = idx
                 }
             }
-            if let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible) {
+            if let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible), self.avPlayer?.currentItem === item {
                 self.avSubtitleGroup = subGroup
                 self.avSubtitleOptions = subGroup.options
                 var choices = [MediaTrackChoice(id: -1, title: "关闭字幕")]
@@ -1518,11 +1560,8 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         player.media = media
         self.vlcPlayer = player
         self.vlcPendingPlay = true
-        externalSubtitleTrackIDs.removeAll()
-        activeExternalSubtitleID = nil
-        initialExternalSubtitleID = externalSubtitles.first?.id
-        subtitleTracks = externalSubtitles.map { MediaTrackChoice(id: $0.id, title: $0.entry.name) }
-        selectedSubtitleTrackID = externalSubtitles.first?.id ?? -1
+        refreshVLCTrackMenus(player: player)
+        selectedSubtitleTrackID = initialVLCSubtitleID ?? -1
 
         vlcPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -1546,7 +1585,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     }
 
     private func mountVLCDrawableIfReady() {
-        guard !didStop, engine == .vlc, let player = vlcPlayer, let view = vlcContainerView else { return }
+        guard shouldPlay, engine == .vlc, let player = vlcPlayer, let view = vlcContainerView else { return }
         guard !view.bounds.isEmpty else { return }
         if (player.drawable as? UIView) !== view {
             player.drawable = view
@@ -1556,15 +1595,14 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             vlcBufferingStart = ProcessInfo.processInfo.systemUptime
             player.rate = playbackRate
             player.play()
-            if let initialID = initialExternalSubtitleID {
-                initialExternalSubtitleID = nil
+            if let initialID = initialVLCSubtitleID, initialID < -1 {
                 subtitleLoadTask = Task { await loadExternalSubtitle(id: initialID, player: player) }
             }
         }
     }
 
     private func loadExternalSubtitle(id: Int, player: VLCMediaPlayer) async {
-        guard let choice = externalSubtitles.first(where: { $0.id == id }),
+        guard !Task.isCancelled, let choice = externalSubtitles.first(where: { $0.id == id }),
               engine == .vlc, vlcPlayer === player else { return }
         if let trackID = externalSubtitleTrackIDs[id] {
             player.currentVideoSubTitleIndex = Int32(trackID)
@@ -1687,7 +1725,13 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
     private func refreshVLCState() {
         guard !didStop, engine == .vlc, let player = vlcPlayer else { return }
+        guard shouldPlay else {
+            // opening / buffering 期间的暂停可能尚未生效，拦住迟到的播放回调。
+            if player.isPlaying { player.pause() }
+            return
+        }
         mountVLCDrawableIfReady()
+        guard !vlcPendingPlay else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
         let rawTimeMS = player.time.intValue
@@ -1771,11 +1815,10 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
             if vlcBufferingStart == nil {
                 vlcBufferingStart = now
             } else if let since = vlcBufferingStart, now - since > 20 {
-                if !vlcDidRetryStall, let url = resolvedStreamURL {
+                if !vlcDidRetryStall {
                     vlcDidRetryStall = true
-                    let resumeAt = currentTime
                     logger.warning("VLC buffering stalled >20s without time advance, rebuilding media stream")
-                    startVLCPlayer(with: url, initialSeekSeconds: resumeAt)
+                    startEngine(.vlc(seek: vlcPendingInitialSeek ?? currentTime))
                 }
             }
         case .playing, .esAdded:
@@ -1839,69 +1882,88 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
         subtitleTracks = [MediaTrackChoice(id: -1, title: "关闭字幕")] + embedded + externalSubtitles.map {
             MediaTrackChoice(id: $0.id, title: $0.entry.name)
         }
-        selectedSubtitleTrackID = activeExternalSubtitleID ?? Int(player.currentVideoSubTitleIndex)
+        // 内嵌轨道异步出现；等目标轨道可用后再恢复，并覆盖 VLC 迟到的自动选择。
+        if let id = vlcSubtitlePreference, id == -1 || embedded.contains(where: { $0.id == id }) {
+            if Int(player.currentVideoSubTitleIndex) != id {
+                player.currentVideoSubTitleIndex = Int32(id)
+            }
+            selectedSubtitleTrackID = id
+        } else {
+            selectedSubtitleTrackID = activeExternalSubtitleID ?? Int(player.currentVideoSubTitleIndex)
+        }
     }
 
     // MARK: - Unified Controls
 
+    private func pausePlayback() {
+        wantsPlayback = false
+        avStartupWatchdogTask?.cancel()
+        avPlayer?.pause()
+        if !vlcPendingPlay { vlcPlayer?.pause() }
+        lastVLCTimeAdvanceUptime = 0
+        vlcBufferingStart = nil
+        isPlaying = false
+        isBuffering = false
+        if !didReportError, status != "播放完成" { status = "已暂停" }
+    }
+
     func pauseForBackground() {
-        switch engine {
-        case .nativeAVPlayer:
-            avPlayer?.pause()
-            isPlaying = false
-            isBuffering = false
-            if avPlayer?.currentItem?.status == .readyToPlay {
-                status = "已暂停"
-            }
-        case .vlc:
-            if let player = vlcPlayer {
-                if player.isPlaying {
-                    player.pause()
-                }
-                lastVLCTimeAdvanceUptime = 0
-                isPlaying = false
-                isBuffering = false
-                vlcBufferingStart = nil
-                status = "已暂停"
-            }
+        guard !didStop else { return }
+        isInBackground = true
+        pausePlayback()
+        canControl = false
+    }
+
+    func handleSceneForeground() {
+        guard isInBackground, !didStop, !didReportError else { return }
+        isInBackground = false
+        // 未播放过的引擎可能永远收不到 ready / playing；允许用户直接点播放。
+        canControl = pendingStart != nil || avPlayer != nil || vlcPlayer != nil
+        if !canControl {
+            isBuffering = true
+            status = "正在准备播放…"
         }
     }
 
     func togglePlayback() {
+        guard !isInBackground, !didStop, !didReportError, canControl else { return }
+        if wantsPlayback, isPlaying || avPlayer?.timeControlStatus == .waitingToPlayAtSpecifiedRate || vlcPlayer?.isPlaying == true {
+            pausePlayback()
+            return
+        }
+        wantsPlayback = true
+        if let pendingStart {
+            startEngine(pendingStart)
+            return
+        }
         switch engine {
         case .nativeAVPlayer:
             guard let player = avPlayer else { return }
-            if isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
-                player.pause()
-            } else {
-                if status == "播放完成" {
-                    player.seek(to: .zero)
-                }
-                player.defaultRate = playbackRate
-                player.play()
-            }
+            if status == "播放完成" { player.seek(to: .zero) }
+            playAVPlayer(player)
         case .vlc:
             guard let player = vlcPlayer else { return }
-            if player.isPlaying {
-                player.pause()
-                lastVLCTimeAdvanceUptime = 0
-            } else {
-                if player.state == .ended, let url = resolvedStreamURL {
-                    startVLCPlayer(with: url)
-                } else {
-                    vlcBufferingStart = ProcessInfo.processInfo.systemUptime
-                    player.play()
-                    player.rate = playbackRate
-                }
+            if player.state == .ended {
+                startEngine(.vlc(seek: 0))
+                return
+            }
+            if !vlcPendingPlay {
+                vlcBufferingStart = ProcessInfo.processInfo.systemUptime
+                player.play()
+                player.rate = playbackRate
             }
             refreshVLCState()
         }
     }
 
     func seek(to seconds: Double) {
-        guard seconds.isFinite else { return }
+        guard !isInBackground, seconds.isFinite else { return }
         let clamped = duration > 0 ? min(max(0, seconds), duration) : max(0, seconds)
         currentTime = clamped
+        if case .vlc? = pendingStart {
+            pendingStart = .vlc(seek: clamped)
+            return
+        }
 
         switch engine {
         case .nativeAVPlayer:
@@ -1941,6 +2003,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
 
     func setPlaybackRate(_ rate: Float) {
         playbackRate = rate
+        guard shouldPlay else { return }
         switch engine {
         case .nativeAVPlayer:
             avPlayer?.defaultRate = rate
@@ -1965,33 +2028,38 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     }
 
     func selectSubtitleTrack(_ id: Int) {
-        if engine == .vlc, id < -1, let player = vlcPlayer {
-            initialExternalSubtitleID = nil
-            subtitleLoadTask?.cancel()
-            subtitleLoadTask = Task { await loadExternalSubtitle(id: id, player: player) }
-            return
-        }
-        initialExternalSubtitleID = nil
-        subtitleLoadTask?.cancel()
-        subtitleLoadTask = nil
-        activeExternalSubtitleID = nil
-        selectedSubtitleTrackID = id
         switch engine {
         case .nativeAVPlayer:
             guard let item = avPlayer?.currentItem, let group = avSubtitleGroup else { return }
             if id < 0 {
                 item.select(nil, in: group)
+                vlcSubtitlePreference = -1
             } else if id < avSubtitleOptions.count {
                 item.select(avSubtitleOptions[id], in: group)
+                vlcSubtitlePreference = nil
             }
         case .vlc:
-            vlcPlayer?.currentVideoSubTitleIndex = Int32(id)
+            guard let player = vlcPlayer else { return }
+            vlcSubtitlePreference = id
+            subtitleLoadTask?.cancel()
+            subtitleLoadTask = nil
+            activeExternalSubtitleID = nil
+            if id < -1 {
+                if !vlcPendingPlay {
+                    subtitleLoadTask = Task { await loadExternalSubtitle(id: id, player: player) }
+                }
+            } else {
+                player.currentVideoSubTitleIndex = Int32(id)
+            }
         }
+        selectedSubtitleTrackID = id
     }
 
     func stop() {
         guard !didStop else { return }
         didStop = true
+        proxyStartTask?.cancel()
+        pendingStart = nil
         tearDownAVPlayer()
         tearDownVLC()
         proxy?.stop()
@@ -2007,7 +2075,7 @@ final class PinnedVLCPlayback: NSObject, ObservableObject, VLCMediaPlayerDelegat
     }
 
     private func reportFatalError(_ error: Error) {
-        guard !didReportError else { return }
+        guard !didStop, !didReportError else { return }
         didReportError = true
         isBuffering = false
         isPlaying = false

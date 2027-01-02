@@ -7,19 +7,33 @@ struct PairingClaim: Codable, Sendable {
     let deviceSecret: String
 }
 
-struct SharedServerStatus: Codable, Sendable {
+struct SharedServerStatus: Codable, Equatable, Sendable {
+    static let catalogHeader = "X-Nearview-Catalog-Status"
+    static let rootHeader = "X-Nearview-Root-ID"
+
     let rootName: String
     let catalogRevision: UInt64
+    // 会话随每次开启共享而变化；同一个文件夹重启共享时仍可续传。
+    let catalogSessionID: UUID?
+    let rootID: String?
 
-    init(rootName: String, catalogRevision: UInt64 = 0) {
+    init(rootName: String, catalogRevision: UInt64 = 0, catalogSessionID: UUID? = nil, rootID: String? = nil) {
         self.rootName = rootName
         self.catalogRevision = catalogRevision
+        self.catalogSessionID = catalogSessionID
+        self.rootID = rootID
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         rootName = try container.decode(String.self, forKey: .rootName)
         catalogRevision = try container.decodeIfPresent(UInt64.self, forKey: .catalogRevision) ?? 0
+        catalogSessionID = try container.decodeIfPresent(UUID.self, forKey: .catalogSessionID)
+        rootID = try container.decodeIfPresent(String.self, forKey: .rootID)
+        guard !rootName.isEmpty, rootName.utf8.count <= 1_024,
+              rootID.map({ !$0.isEmpty && $0.utf8.count <= 128 && $0.utf8.allSatisfy { $0 == 45 || (48...57).contains($0) } }) ?? true else {
+            throw CocoaError(.coderReadCorrupt)
+        }
     }
 }
 

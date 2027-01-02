@@ -482,12 +482,17 @@ final class PairingGateway: @unchecked Sendable {
         }
     }
 
+    private func serverStatus(revision: UInt64) -> SharedServerStatus {
+        SharedServerStatus(rootName: rootName, catalogRevision: revision, catalogSessionID: videoIndex.catalogSessionID, rootID: videoIndex.rootID)
+    }
+
     private func replyJSON(
         _ client: Client,
         status: Int = 200,
         body: Data,
         head: Bool = false,
-        keepAlive: Bool = true
+        keepAlive: Bool = true,
+        catalogStatus: String? = nil
     ) {
         guard !client.closed else { return }
         let reason = Self.httpReason(for: status)
@@ -495,6 +500,7 @@ final class PairingGateway: @unchecked Sendable {
         var header = "HTTP/1.1 \(status) \(reason)\r\n"
         header += "Content-Length: \(body.count)\r\n"
         header += "Content-Type: application/json; charset=utf-8\r\n"
+        if let catalogStatus { header += "\(SharedServerStatus.catalogHeader): \(catalogStatus)\r\n" }
         header += "Cache-Control: no-store\r\n"
         header += "Connection: \(connectionHeader)\r\n"
         if keepAlive { header += "Keep-Alive: timeout=90\r\n" }
@@ -562,8 +568,12 @@ final class PairingGateway: @unchecked Sendable {
                 onChange()
             }
 
+            if let expectedRoot = request.headers[SharedServerStatus.rootHeader.lowercased()], expectedRoot != videoIndex.rootID {
+                replyJSON(client, status: 409, body: Data("共享文件夹已切换。".utf8), head: request.method == "HEAD", keepAlive: keepAlive)
+                return
+            }
             if suffix == "__nearview_status" {
-                let status = SharedServerStatus(rootName: rootName, catalogRevision: videoIndex.revision)
+                let status = serverStatus(revision: videoIndex.revision)
                 replyJSON(client, body: try JSONEncoder().encode(status), head: request.method == "HEAD", keepAlive: keepAlive)
             } else if suffix == "__nearview_catalog" {
                 try serveCatalog(components: components, method: request.method, client: client, keepAlive: keepAlive)
@@ -636,9 +646,11 @@ final class PairingGateway: @unchecked Sendable {
             return
         }
         if offset == 0 {
-            onDiagnostic("catalog ok path=\(relative.isEmpty ? "/" : relative) bytes=\(result.data.count) rev=\(videoIndex.revision) connReq=#\(client.requestCount)")
+            onDiagnostic("catalog ok path=\(relative.isEmpty ? "/" : relative) bytes=\(result.data.count) rev=\(result.revision) connReq=#\(client.requestCount)")
         }
-        replyJSON(client, body: result.data, head: method == "HEAD", keepAlive: keepAlive)
+        // 状态随目录页返回，版本号与该页在同一个索引锁内取出。
+        let metadata = try JSONEncoder().encode(serverStatus(revision: result.revision)).base64EncodedString()
+        replyJSON(client, body: result.data, head: method == "HEAD", keepAlive: keepAlive, catalogStatus: metadata)
     }
 
     private func serveSubtitleCatalog(

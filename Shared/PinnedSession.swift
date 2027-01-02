@@ -123,7 +123,11 @@ final class PinnedSessionPool: @unchecked Sendable {
             currentKey = nil
             return prev
         }
-        old?.invalidateAndCancel()
+        if failedSession == nil {
+            old?.invalidateAndCancel()
+        } else {
+            old?.finishTasksAndInvalidate()
+        }
     }
 
     func invalidate() {
@@ -171,6 +175,8 @@ enum PinnedDownloadError: LocalizedError, Sendable {
     case invalidResponse
     case httpStatus(Int)
     case insufficientDiskSpace
+    case unverifiedPartial
+    case differentSource
 
     var errorDescription: String? {
         switch self {
@@ -179,7 +185,11 @@ enum PinnedDownloadError: LocalizedError, Sendable {
         case .httpStatus(401):
             "Mac 拒绝了此设备的访问请求，请重新配对。"
         case .httpStatus(404):
-            "Mac 上的原视频已被移动或删除。"
+            "Mac 上的原视频或字幕已被移动或删除。"
+        case .httpStatus(409), .differentSource:
+            "共享来源已变化。请恢复原来的 Mac 和共享文件夹后再继续。"
+        case .unverifiedPartial:
+            "旧分片没有文件版本信息，已保留原数据。请确认后取消此任务并重新下载。"
         case .httpStatus(let status):
             "下载失败（HTTP \(status)），请确认 Mac 仍在共享。"
         case .insufficientDiskSpace:
@@ -202,6 +212,8 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
     private let originURL: URL
     private let authorization: String
     private let partFileURL: URL
+    private let expectedRootID: String?
+    private let onMetadata: @MainActor @Sendable (NearviewSourceVersion.Validator?, Int64) throws -> Void
     private let onProgress: @Sendable (DownloadProgressSnapshot) -> Void
     private let queue = DispatchQueue(label: "app.nearview.ios.range-download", qos: .utility)
     private lazy var delegateQueue: OperationQueue = {
@@ -226,7 +238,6 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
     private var speedWindowBytes: Int64 = 0
     private var currentSpeed: Double = 0
     private var finished = false
-    private var cancelledByUser = false
     private var started = false
 
     init(
@@ -235,10 +246,14 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
         partFileURL: URL,
         initialValidator: NearviewSourceVersion.Validator? = nil,
         expectedLength: Int64? = nil,
+        expectedRootID: String? = nil,
+        onMetadata: @escaping @MainActor @Sendable (NearviewSourceVersion.Validator?, Int64) throws -> Void,
         onProgress: @escaping @Sendable (DownloadProgressSnapshot) -> Void
     ) {
         self.originURL = originURL
         self.partFileURL = partFileURL
+        self.expectedRootID = expectedRootID
+        self.onMetadata = onMetadata
         self.authorization = payload.basicAuthorizationHeader
         self.sourceValidator = initialValidator
         self.expectedLength = expectedLength
@@ -269,31 +284,16 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
                         speedWindowTime = ProcessInfo.processInfo.systemUptime
                         startRequest()
                     } catch {
-                        finish(.failure(error), deletePartFile: false)
+                        finish(.failure(error))
                     }
                 }
             }
-        } onCancel: { [weak self] in
-            self?.queue.async { [weak self] in
-                guard let self else { return }
-                self.finish(.failure(CancellationError()), deletePartFile: self.cancelledByUser)
-            }
-        }
+        } onCancel: { [weak self] in self?.suspend() }
     }
 
-    /// 暂停时保留磁盘上的 .part 文件，以便随时从断点毫秒级恢复。
+    // 关闭写入后再由队列根据任务状态决定是否保留分片。
     func suspend() {
-        queue.async {
-            self.finish(.failure(CancellationError()), deletePartFile: false)
-        }
-    }
-
-    /// 用户主动取消下载时清理磁盘上的 .part 文件。
-    func cancelAndRemovePart() {
-        queue.async {
-            self.cancelledByUser = true
-            self.finish(.failure(CancellationError()), deletePartFile: true)
-        }
+        queue.async { self.finish(.failure(CancellationError())) }
     }
 
     private func preparePartFile() throws {
@@ -315,9 +315,8 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
         let endOffset = try handle.seekToEnd()
         written = Int64(endOffset)
         if written > 0, sourceValidator == nil {
-            try handle.truncate(atOffset: 0)
-            try handle.seek(toOffset: 0)
-            written = 0
+            try handle.close()
+            throw PinnedDownloadError.unverifiedPartial
         }
         file = handle
         writeBuffer.reserveCapacity(Self.writeBufferThreshold + 64 * 1_024)
@@ -329,11 +328,34 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
         writeBuffer.removeAll(keepingCapacity: true)
     }
 
+    // 先保存版本和总长度，再放行响应体。进程异常退出时，分片一定有对应的版本。
+    private func acceptResponse(_ completion: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let total = expectedLength, let validator = sourceValidator else {
+            completion(.cancel)
+            finish(.failure(PinnedDownloadError.invalidResponse))
+            return
+        }
+        Task { @MainActor [self] in
+            let result = Result { try onMetadata(validator, total) }
+            queue.async { [self] in
+                guard !finished else { completion(.cancel); return }
+                switch result {
+                case .success:
+                    reportProgress(force: true)
+                    completion(.allow)
+                case .failure(let error):
+                    completion(.cancel)
+                    finish(.failure(error))
+                }
+            }
+        }
+    }
+
     func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
         guard !finished, dataTask.taskIdentifier == task?.taskIdentifier else {
             completionHandler(.cancel)
@@ -341,97 +363,85 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
         }
         guard let http = response as? HTTPURLResponse, http.url == originURL else {
             completionHandler(.cancel)
-            finish(.failure(PinnedDownloadError.invalidResponse), deletePartFile: false)
+            finish(.failure(PinnedDownloadError.invalidResponse))
             return
         }
         let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
         guard encoding == nil || encoding == "identity" else {
             completionHandler(.cancel)
-            finish(.failure(PinnedDownloadError.invalidResponse), deletePartFile: false)
+            finish(.failure(PinnedDownloadError.invalidResponse))
             return
         }
 
         // 若已完整下载且服务端返回 416，直接校验完成
         if http.statusCode == 416, let expectedLength, written == expectedLength, expectedLength > 0 {
             completionHandler(.cancel)
-            finish(.success(expectedLength), deletePartFile: false)
+            finish(.success(expectedLength))
             return
         }
 
         // 若源文件在 Mac 上被修改，If-Range 会触发服务端返回 200 OK 全量数据，自动重置分片从头下载
         if http.statusCode == 200, requestedOffset > 0 {
-            guard let total = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init), total > 0 else {
+            guard let total = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init), total > 0,
+                  let validator = NearviewSourceVersion.validator(http) else {
                 completionHandler(.cancel)
-                finish(.failure(PinnedDownloadError.invalidResponse), deletePartFile: false)
+                finish(.failure(PinnedDownloadError.invalidResponse))
                 return
             }
             do {
-                writeBuffer.removeAll(keepingCapacity: true)
-                try file?.truncate(atOffset: 0)
-                try file?.seek(toOffset: 0)
-                written = 0
-                requestedOffset = 0
+                try resetPartForNewSource()
                 expectedLength = total
-                sourceValidator = NearviewSourceVersion.validator(http)
-                completionHandler(.allow)
-                reportProgress(force: true)
+                sourceValidator = validator
+                acceptResponse(completionHandler)
                 return
             } catch {
                 completionHandler(.cancel)
-                finish(.failure(error), deletePartFile: false)
+                finish(.failure(error))
                 return
             }
         }
 
         guard http.statusCode == 206 else {
             completionHandler(.cancel)
-            if http.statusCode == 409, requestedOffset > 0 {
-                // 源文件版本已变更，清空旧分片重试一次
-                try? file?.truncate(atOffset: 0)
-                try? file?.seek(toOffset: 0)
-                written = 0
-                sourceValidator = nil
-            }
-            finish(.failure(PinnedDownloadError.httpStatus(http.statusCode)), deletePartFile: false)
+            // 共享根目录已变更时保留原分片，绝不拿另一个目录里的同名视频续传。
+            finish(.failure(PinnedDownloadError.httpStatus(http.statusCode)))
             return
         }
 
-        let responseValidator = NearviewSourceVersion.validator(http)
-        if let existingValidator = sourceValidator, requestedOffset > 0 {
-            if let responseValidator, responseValidator.value != existingValidator.value {
-                // 文件已更新：重置分片重新拉取
-                do {
-                    writeBuffer.removeAll(keepingCapacity: true)
-                    try file?.truncate(atOffset: 0)
-                    try file?.seek(toOffset: 0)
-                    written = 0
-                    sourceValidator = nil
-                    expectedLength = nil
-                    completionHandler(.cancel)
-                    self.task = nil
-                    startRequest()
-                    return
-                } catch {
-                    completionHandler(.cancel)
-                    finish(.failure(error), deletePartFile: false)
-                    return
-                }
-            }
-        }
-        sourceValidator = responseValidator ?? sourceValidator
-
-        guard let range = Self.parseRange(http.value(forHTTPHeaderField: "Content-Range")),
-              range.lower == requestedOffset,
-              range.total > 0,
+        guard let responseValidator = NearviewSourceVersion.validator(http),
+              let range = Self.parseRange(http.value(forHTTPHeaderField: "Content-Range")),
+              range.lower == requestedOffset, range.lower < range.total,
               range.upper == range.total - 1,
-              http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == range.upper - range.lower + 1 else {
+              http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) == range.total - range.lower else {
             completionHandler(.cancel)
-            finish(.failure(PinnedDownloadError.invalidResponse), deletePartFile: false)
+            finish(.failure(PinnedDownloadError.invalidResponse))
             return
         }
+        if requestedOffset > 0, let existing = sourceValidator, responseValidator.value != existing.value {
+            completionHandler(.cancel)
+            do {
+                try resetPartForNewSource()
+                self.task = nil
+                startRequest()
+            } catch {
+                finish(.failure(error))
+            }
+            return
+        }
+        sourceValidator = responseValidator
         expectedLength = range.total
-        completionHandler(.allow)
-        reportProgress(force: true)
+        acceptResponse(completionHandler)
+    }
+
+    private func resetPartForNewSource() throws {
+        guard let file else { throw PinnedDownloadError.invalidResponse }
+        try file.truncate(atOffset: 0)
+        try file.seek(toOffset: 0)
+        writeBuffer.removeAll(keepingCapacity: true)
+        written = 0
+        requestedOffset = 0
+        sourceValidator = nil
+        expectedLength = nil
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -439,7 +449,7 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
               let expectedLength else { return }
         let (end, overflow) = written.addingReportingOverflow(Int64(data.count))
         guard !overflow, end <= expectedLength else {
-            finish(.failure(PinnedDownloadError.invalidResponse), deletePartFile: false)
+            finish(.failure(PinnedDownloadError.invalidResponse))
             return
         }
         do {
@@ -452,7 +462,7 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
             }
             reportProgress()
         } catch {
-            finish(.failure(error), deletePartFile: false)
+            finish(.failure(error))
         }
     }
 
@@ -462,7 +472,7 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
         do {
             try flushBuffer()
         } catch {
-            finish(.failure(error), deletePartFile: false)
+            finish(.failure(error))
             return
         }
         if let error {
@@ -483,9 +493,9 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
             try flushBuffer()
             try file?.synchronize()
             reportProgress(force: true)
-            finish(.success(total), deletePartFile: false)
+            finish(.success(total))
         } catch {
-            finish(.failure(error), deletePartFile: false)
+            finish(.failure(error))
         }
     }
 
@@ -498,6 +508,7 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
         requestedOffset = written
         var request = URLRequest(url: originURL)
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
+        request.setValue(expectedRootID, forHTTPHeaderField: SharedServerStatus.rootHeader)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("bytes=\(requestedOffset)-", forHTTPHeaderField: "Range")
@@ -512,7 +523,7 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
     private func retryOrFinish(_ error: Error) {
         let attempt = retries + 1
         guard PinnedTransferRetry.shouldRetry(error, attempt: attempt) else {
-            finish(.failure(error), deletePartFile: false)
+            finish(.failure(error))
             return
         }
         retries = attempt
@@ -541,7 +552,7 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
         ))
     }
 
-    private func finish(_ result: Result<Int64, Error>, deletePartFile: Bool) {
+    private func finish(_ result: Result<Int64, Error>) {
         guard !finished else { return }
         finished = true
         task?.cancel()
@@ -550,9 +561,6 @@ final class PinnedRangeDownload: PinnedSessionDelegate, URLSessionDataDelegate, 
         try? file?.synchronize()
         try? file?.close()
         file = nil
-        if deletePartFile {
-            try? FileManager.default.removeItem(at: partFileURL)
-        }
         let pending = continuation
         continuation = nil
         session?.finishTasksAndInvalidate()

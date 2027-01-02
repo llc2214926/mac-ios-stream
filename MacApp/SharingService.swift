@@ -19,10 +19,6 @@ private struct NearviewLogger: Sendable {
             .appendingPathComponent("Nearview", isDirectory: true)
     }
 
-    static var currentLogFileURL: URL {
-        logFileURL(for: Date())
-    }
-
     func info(_ message: String) {
         Self.append(level: "INFO", category: category, message: message)
     }
@@ -83,11 +79,6 @@ private struct NearviewLogger: Sendable {
                   let date = values.contentModificationDate, date < cutoff else { continue }
             try? manager.removeItem(at: file)
         }
-    }
-
-    private static func logFileURL(for date: Date) -> URL {
-        let timestamp = formattedTimestamp(date)
-        return logDirectoryURL.appendingPathComponent("\(timestamp.prefix(10)).txt")
     }
 
     private static func formattedTimestamp(_ date: Date) -> String {
@@ -685,17 +676,16 @@ private enum SharingError: LocalizedError {
 
 extension SharingService {
     static var logDirectoryURL: URL { NearviewLogger.logDirectoryURL }
-    static var currentLogFileURL: URL { NearviewLogger.currentLogFileURL }
 
-    static func logInfo(_ message: String, category: String) {
+    nonisolated static func logInfo(_ message: String, category: String) {
         NearviewLogger(category: category).info(message)
     }
 
-    static func logError(_ message: String, category: String) {
+    nonisolated static func logError(_ message: String, category: String) {
         NearviewLogger(category: category).error(message)
     }
 
-    static func flushLogs() {
+    nonisolated static func flushLogs() {
         NearviewLogger.flush()
     }
 }

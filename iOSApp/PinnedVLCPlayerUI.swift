@@ -467,7 +467,7 @@ struct CinemaPlayerView: View {
                         Button {
                             playback.setPlaybackRate(rate)
                         } label: {
-                            let label = String(format: "%.2gx", rate)
+                            let label = String(format: "%.3gx", rate)
                             if abs(playback.playbackRate - rate) < 0.01 {
                                 Label(label, systemImage: "checkmark")
                             } else {
@@ -476,10 +476,12 @@ struct CinemaPlayerView: View {
                         }
                     }
                 } label: {
-                    Text(String(format: "%.2gx", playback.playbackRate))
+                    Text(String(format: "%.3gx", playback.playbackRate))
                         .font(.caption.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .background(.white.opacity(0.16), in: Capsule())
                 }

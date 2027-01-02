@@ -58,11 +58,15 @@ enum NearviewDiagnosticLog {
 enum LocalVideoError: LocalizedError {
     case invalidName
     case unavailable
+    case subtitleNameConflict
+    case recoveryRequired(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidName: "本地视频文件名无效。"
         case .unavailable: "本地视频不存在或无法读取。"
+        case .subtitleNameConflict: "多份字幕保存后会重名，请在 Mac 上为它们添加不同的语言或版本后缀后重试。"
+        case .recoveryRequired(let location): "部分文件未能恢复，已保留在：\(location)。请先检查文件。"
         }
     }
 }

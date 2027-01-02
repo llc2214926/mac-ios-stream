@@ -104,21 +104,29 @@ struct VideoCatalog: Codable, Sendable {
         return isSubtitle(newName) ? newName : nil
     }
 
-    /// Match a sidecar only when its stem is exact or adds a conventional language/variant suffix.
-    static func matchingSubtitleNames(videoName: String, subtitleNames: [String]) -> [String] {
-        guard isVideo(videoName) else { return [] }
-        let videoStem = normalizedSubtitleStem(videoName)
-        let matches = subtitleNames.filter { subtitleVariantSuffix(videoName: videoName, subtitleName: $0) != nil }
+    static func subtitleURL(payload: PairingPayload, videoPath: [String], name: String) -> URL? {
+        guard let video = videoPath.last, isVideo(video), videoPath.allSatisfy(validName), isSubtitle(name) else { return nil }
+        let path = (videoPath.dropLast() + [name]).joined(separator: "/")
+        return payload.url(pathComponents: ["__nearview_subtitle"], query: [URLQueryItem(name: "path", value: path)])
+    }
 
-        let subStems = Set(matches.filter { subtitleExtension($0) == "sub" }.map(normalizedSubtitleStem))
-        let idxStems = Set(matches.filter { subtitleExtension($0) == "idx" }.map(normalizedSubtitleStem))
-        let usable = matches.filter { name in
+    fileprivate static func playableSubtitleNames(_ names: [String]) -> [String] {
+        let subStems = Set(names.filter { subtitleExtension($0) == "sub" }.map(normalizedSubtitleStem))
+        let idxStems = Set(names.filter { subtitleExtension($0) == "idx" }.map(normalizedSubtitleStem))
+        return names.filter { name in
             let ext = subtitleExtension(name)
             let stem = normalizedSubtitleStem(name)
             if ext == "idx" { return subStems.contains(stem) }
             return ext != "sub" || !idxStems.contains(stem)
         }
-        return usable.sorted { lhs, rhs in
+    }
+
+    /// Match a sidecar only when its stem is exact or adds a conventional language/variant suffix.
+    static func matchingSubtitleNames(videoName: String, subtitleNames: [String]) -> [String] {
+        guard isVideo(videoName) else { return [] }
+        let videoStem = normalizedSubtitleStem(videoName)
+        let matches = subtitleNames.filter { subtitleVariantSuffix(videoName: videoName, subtitleName: $0) != nil }
+        return playableSubtitleNames(matches).sorted { lhs, rhs in
             let lhsExact = normalizedSubtitleStem(lhs) == videoStem
             let rhsExact = normalizedSubtitleStem(rhs) == videoStem
             if lhsExact != rhsExact { return lhsExact }
@@ -236,6 +244,16 @@ struct SubtitleCatalog: Codable, Sendable {
     /// Match only exact video stems or explicit language/variant suffixes.
     static func matching(videoName: String, siblingNames: [String]) -> SubtitleCatalog {
         let names = VideoCatalog.matchingSubtitleNames(videoName: videoName, subtitleNames: siblingNames)
+        return makeCatalog(names: names, siblingNames: siblingNames)
+    }
+
+    // 本地文件已按归属标记核实；在“文件”中仅改视频名不会改变其字幕归属。
+    static func owned(fileNames: [String]) -> SubtitleCatalog {
+        let names = fileNames.filter(VideoCatalog.isSubtitle)
+        return makeCatalog(names: VideoCatalog.playableSubtitleNames(names), siblingNames: names)
+    }
+
+    private static func makeCatalog(names: [String], siblingNames: [String]) -> SubtitleCatalog {
         var entries = names.prefix(maximumEntries).map { name in
             Entry(name: name, companionName: VideoCatalog.subtitleCompanionName(for: name, among: siblingNames))
         }
